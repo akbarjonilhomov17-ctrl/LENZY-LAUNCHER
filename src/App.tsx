@@ -180,6 +180,27 @@ export default function App() {
             setGithubRepo((prev) => prev || d.githubRepo);
           }
         }
+        try {
+          const savedToken = localStorage.getItem('lenzy_session_token');
+          if (savedToken && !auth.currentUser) {
+            const meRes = await fetch('/api/account/me', {
+              headers: { Authorization: `Bearer ${savedToken}` },
+            });
+            if (meRes.ok) {
+              const meData = await meRes.json();
+              if (meData.user) {
+                setToken(savedToken);
+                setUser(meData.user);
+                if (meData.user.theme) setTheme(meData.user.theme);
+                if (meData.user.language) setLanguage(meData.user.language);
+              }
+            } else if (meRes.status === 401) {
+              localStorage.removeItem('lenzy_session_token');
+            }
+          }
+        } catch {
+          // Non-blocking session restore
+        }
       } catch {
         // Non-blocking initial load
       }
@@ -203,17 +224,21 @@ export default function App() {
     };
   }, []);
 
-  // Listen to Firebase Google Auth state across reloads
+  // Listen to Firebase Google & Email Auth state across reloads
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser && fbUser.email && fbUser.emailVerified) {
         try {
           const idToken = await fbUser.getIdToken();
-          await syncGoogleProfileToFirestore({
-            uid: fbUser.uid,
-            email: fbUser.email,
-            displayName: fbUser.displayName,
-          });
+          try {
+            await syncGoogleProfileToFirestore({
+              uid: fbUser.uid,
+              email: fbUser.email,
+              displayName: fbUser.displayName,
+            });
+          } catch {
+            // Firestore profile sync is best-effort
+          }
           const res = await fetch('/api/auth/google-sync', {
             method: 'POST',
             headers: {
@@ -236,18 +261,68 @@ export default function App() {
     return () => unsub();
   }, []);
 
-  // Real-time WebSocket synchronization
+  // Real-time WebSocket synchronization (with clean HTTP polling fallback on serverless)
   useEffect(() => {
     let closed = false;
+    let openedOnce = false;
+    let failCount = 0;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+    function startPollingFallback() {
+      if (closed || pollTimer) return;
+      pollTimer = setInterval(() => {
+        if (closed || document.hidden) return;
+        void (async () => {
+          try {
+            const [srvRes, updRes] = await Promise.all([
+              fetch('/api/servers'),
+              fetch('/api/updates'),
+            ]);
+            if (srvRes.ok) {
+              const d = await srvRes.json();
+              if (d.servers) setServers(d.servers);
+              if (d.lanRooms) setLanRooms(d.lanRooms);
+            }
+            if (updRes.ok) {
+              const d = await updRes.json();
+              if (d.announcements) setAnnouncements(d.announcements);
+            }
+            if (token) {
+              const meRes = await fetch('/api/account/me', {
+                headers: { Authorization: `Bearer ${token}` },
+              });
+              if (meRes.ok) {
+                const me = await meRes.json();
+                if (me.user) setUser(me.user);
+              }
+            }
+          } catch {
+            // Silent background poll retry
+          }
+        })();
+      }, 20000);
+    }
 
     function connect() {
       if (closed) return;
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      let ws: WebSocket;
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      } catch {
+        startPollingFallback();
+        return;
+      }
       wsRef.current = ws;
 
       ws.onopen = () => {
+        openedOnce = true;
+        failCount = 0;
+        if (pollTimer) {
+          clearInterval(pollTimer);
+          pollTimer = null;
+        }
         setWsConnected(true);
         if (token) {
           ws.send(JSON.stringify({ type: 'auth', payload: { token } }));
@@ -293,9 +368,16 @@ export default function App() {
 
       ws.onclose = () => {
         setWsConnected(false);
-        if (!closed) {
-          reconnectTimer = setTimeout(connect, 2500);
+        if (closed) return;
+        if (!openedOnce) {
+          failCount += 1;
+          if (failCount >= 2) {
+            // Serverless hosts (e.g., Vercel) do not keep persistent WS sockets; switch to HTTP polling
+            startPollingFallback();
+            return;
+          }
         }
+        reconnectTimer = setTimeout(connect, 2500);
       };
     }
 
@@ -303,6 +385,7 @@ export default function App() {
     return () => {
       closed = true;
       if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (pollTimer) clearInterval(pollTimer);
       wsRef.current?.close();
     };
   }, [token]);
@@ -322,6 +405,11 @@ export default function App() {
   ) {
     setToken(newToken);
     setUser(newUser);
+    try {
+      localStorage.setItem('lenzy_session_token', newToken);
+    } catch {
+      // Ignore storage limits
+    }
     if (newUser.theme) setTheme(newUser.theme);
     if (newUser.language) setLanguage(newUser.language);
     if (totpQrDataUrl && totpSecret) {
@@ -334,6 +422,11 @@ export default function App() {
     setToken(null);
     setUser(null);
     setRealLaunchSession(null);
+    try {
+      localStorage.removeItem('lenzy_session_token');
+    } catch {
+      // Ignore storage limits
+    }
     if (section === 'admin') setSection('home');
     try {
       await signOut(auth);

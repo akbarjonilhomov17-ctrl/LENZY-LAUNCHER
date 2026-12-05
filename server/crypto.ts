@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 
 const ADMIN_EMAILS = new Set([
@@ -11,14 +12,50 @@ export function isAdminEmail(email: string | null | undefined): boolean {
   return ADMIN_EMAILS.has(email.trim().toLowerCase());
 }
 
-// Runtime secrets from environment with secure ephemeral memory fallbacks
-const SESSION_SECRET_KEY = process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-  ? process.env.SESSION_SECRET
-  : crypto.randomBytes(32).toString('hex');
+function loadOrCreateRuntimeSecrets(): { sessionSecret: string; encryptionKey: string } {
+  const envSession = process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
+    ? process.env.SESSION_SECRET
+    : '';
+  const envEnc = process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.length >= 16
+    ? process.env.ENCRYPTION_KEY
+    : '';
+  if (envSession && envEnc) {
+    return { sessionSecret: envSession, encryptionKey: envEnc };
+  }
 
-const RAW_ENCRYPTION_KEY = process.env.ENCRYPTION_KEY && process.env.ENCRYPTION_KEY.length >= 16
-  ? process.env.ENCRYPTION_KEY
-  : crypto.randomBytes(32).toString('hex');
+  const keyFile = '/tmp/.lenzy-ephemeral-keys.json';
+  try {
+    if (fs.existsSync(keyFile)) {
+      const saved = JSON.parse(fs.readFileSync(keyFile, 'utf8')) as {
+        sessionSecret?: string;
+        encryptionKey?: string;
+      };
+      if (saved.sessionSecret && saved.encryptionKey) {
+        return {
+          sessionSecret: envSession || saved.sessionSecret,
+          encryptionKey: envEnc || saved.encryptionKey,
+        };
+      }
+    }
+  } catch {
+    // recreate cleanly
+  }
+
+  const generated = {
+    sessionSecret: envSession || crypto.randomBytes(32).toString('hex'),
+    encryptionKey: envEnc || crypto.randomBytes(32).toString('hex'),
+  };
+  try {
+    fs.writeFileSync(keyFile, JSON.stringify(generated), { mode: 0o600 });
+  } catch {
+    // ignore read-only /tmp errors
+  }
+  return generated;
+}
+
+const RUNTIME_SECRETS = loadOrCreateRuntimeSecrets();
+const SESSION_SECRET_KEY = RUNTIME_SECRETS.sessionSecret;
+const RAW_ENCRYPTION_KEY = RUNTIME_SECRETS.encryptionKey;
 
 const AES_KEY = crypto.createHash('sha256').update(RAW_ENCRYPTION_KEY).digest();
 
@@ -86,6 +123,7 @@ export function generateSixDigitCode(): string {
 export interface SessionPayload {
   uid: string;
   email: string;
+  username?: string;
   emailVerified: boolean;
   authMethod: 'google' | 'gmail_code' | 'telegram';
   exp: number;
@@ -123,6 +161,48 @@ export function verifySessionToken(token: string, expectedType: 'session' | '2fa
     if (!parsed || parsed.type !== expectedType) return null;
     if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
     return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function signTicketToken<T extends Record<string, unknown>>(kind: string, data: T, ttlSeconds = 600): string {
+  const full = {
+    kind,
+    data,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+  };
+  const encoded = Buffer.from(JSON.stringify(full)).toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', SESSION_SECRET_KEY)
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyTicketToken<T>(token: string, expectedKind: string): T | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = crypto
+    .createHmac('sha256', SESSION_SECRET_KEY)
+    .update(encoded)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expectedSig);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as {
+      kind?: string;
+      data?: T;
+      exp?: number;
+    };
+    if (!parsed || parsed.kind !== expectedKind || !parsed.data || !parsed.exp) return null;
+    if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    return parsed.data;
   } catch {
     return null;
   }

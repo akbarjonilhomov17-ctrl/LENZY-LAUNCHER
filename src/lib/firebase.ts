@@ -87,6 +87,7 @@ export async function syncGoogleProfileToFirestore(params: {
   uid: string;
   email: string;
   displayName?: string | null;
+  authMethod?: 'google' | 'gmail_code';
 }): Promise<void> {
   if (syncedProfileUids.has(params.uid)) return;
   const existingPromise = inFlightProfileSyncs.get(params.uid);
@@ -112,7 +113,7 @@ export async function syncGoogleProfileToFirestore(params: {
           uid: params.uid,
           username: cleanName.length >= 2 ? cleanName : `Player_${params.uid.slice(0, 5)}`,
           email: params.email.toLowerCase(),
-          authMethod: 'google',
+          authMethod: params.authMethod || 'google',
           role: 'user',
           balanceUzs: 0,
           twoFactorEnabled: false,

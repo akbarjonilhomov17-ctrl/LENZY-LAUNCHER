@@ -16,11 +16,13 @@ import {
   hashPassword,
   hashVerificationCode,
   isAdminEmail,
+  signTicketToken,
   signToken,
   verifyFirebaseIdToken,
   verifyHmacCode,
   verifyPassword,
   verifySessionToken,
+  verifyTicketToken,
   verifyTotpCode,
 } from './server/crypto.ts';
 import {
@@ -150,7 +152,40 @@ async function sendVerificationEmail(
 async function resolveUserFromToken(token: string): Promise<StoredUser | null> {
   const localClaims = verifySessionToken(token, 'session');
   if (localClaims) {
-    const user = store.users.get(localClaims.uid);
+    let user = store.users.get(localClaims.uid) || store.findUserByEmail(localClaims.email);
+    if (!user) {
+      const now = new Date().toISOString();
+      const rawName = (localClaims.username || localClaims.email.split('@')[0] || 'Player')
+        .replace(/[^a-zA-Z0-9_.\- ]/g, '')
+        .slice(0, 24);
+      user = {
+        uid: localClaims.uid,
+        username: rawName.length >= 2 ? rawName : 'LenzyPlayer',
+        email: localClaims.email.toLowerCase(),
+        emailVerified: Boolean(localClaims.emailVerified),
+        authMethod: localClaims.authMethod,
+        passwordHash: null,
+        twoFactorEnabled: localClaims.authMethod === 'telegram',
+        totpSecretEnc: encryptSensitiveString(generateTotpSecret()),
+        telegramIdEnc: null,
+        balanceUzs: 0,
+        rank: 'none',
+        rankExpiresAt: null,
+        skinId: 'laby_emerald',
+        skinModel: 'classic',
+        ramMb: 4096,
+        selectedVersion: '1.21.11-Fabric',
+        theme: 'dark',
+        bgTheme: 'emerald',
+        language: 'uz',
+        banned: false,
+        installedPackages: ['mod-sodium', 'mod-iris'],
+        ownedItems: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      store.users.set(user.uid, user);
+    }
     if (user && !user.banned) return user;
     return null;
   }
@@ -823,13 +858,15 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     }
 
     const code = generateSixDigitCode();
+    const codeHash = hashVerificationCode(email, code);
     store.emailTickets.set(`${purpose}:${email}`, {
       email,
-      codeHash: hashVerificationCode(email, code),
+      codeHash,
       purpose,
       expiresAt: Date.now() + 10 * 60 * 1000,
       attempts: 0,
     });
+    const ticketToken = signTicketToken('email_reg', { email, codeHash, purpose }, 600);
 
     try {
       await sendVerificationEmail(
@@ -837,7 +874,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
         code,
         purpose === 'register' ? 'Ro‘yxatdan o‘tish' : 'Ikki bosqichli kirish (2FA)',
       );
-      res.json({ ok: true, expiresInSec: 600, deliveryMode: 'smtp' });
+      res.json({ ok: true, expiresInSec: 600, deliveryMode: 'smtp', ticketToken });
     } catch (err) {
       store.emailTickets.delete(`${purpose}:${email}`);
       if (err instanceof Error && err.message === 'SMTP_NOT_CONFIGURED') {
@@ -858,6 +895,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     const username = String(req.body?.username || '').trim();
     const password = String(req.body?.password || '');
     const enable2fa = req.body?.enable2fa !== false;
+    const ticketToken = String(req.body?.ticketToken || '');
 
     if (!isValidEmail(email)) {
       res.status(400).json({ error: 'Email manzili noto‘g‘ri.' });
@@ -877,18 +915,29 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     }
 
     const ticketKey = `register:${email}`;
-    const ticket = store.emailTickets.get(ticketKey);
-    if (!ticket || ticket.expiresAt < Date.now()) {
+    const memTicket = store.emailTickets.get(ticketKey);
+    const statTicket = verifyTicketToken<{ email: string; codeHash: string; purpose: string }>(
+      ticketToken,
+      'email_reg',
+    );
+    const expectedCodeHash =
+      memTicket && memTicket.expiresAt >= Date.now()
+        ? memTicket.codeHash
+        : statTicket && statTicket.email === email
+          ? statTicket.codeHash
+          : '';
+
+    if (!expectedCodeHash) {
       res.status(400).json({ error: 'Tasdiqlash kodi muddati tugagan. Yangi kod so‘rang.' });
       return;
     }
-    if (ticket.attempts >= 5) {
+    if (memTicket && memTicket.attempts >= 5) {
       store.emailTickets.delete(ticketKey);
       res.status(429).json({ error: 'Juda ko‘p noto‘g‘ri urinish. Yangi kod oling.' });
       return;
     }
-    if (!verifyHmacCode(email, code, ticket.codeHash)) {
-      ticket.attempts += 1;
+    if (!verifyHmacCode(email, code, expectedCodeHash)) {
+      if (memTicket) memTicket.attempts += 1;
       res.status(400).json({ error: '6 xonali tasdiqlash kodi noto‘g‘ri.' });
       return;
     }
@@ -937,6 +986,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     const token = signToken({
       uid: newUser.uid,
       email: newUser.email,
+      username: newUser.username,
       emailVerified: true,
       authMethod: 'gmail_code',
       type: 'session',
@@ -1077,26 +1127,35 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     res.json({ token, user: store.sanitizeUser(user) });
   });
 
-  // --- AUTH: 5. Google Firebase Token Sync ---
+  // --- AUTH: 5. Google / Firebase Email Token Sync ---
   app.post('/api/auth/google-sync', authenticateRequest, (req: AuthedRequest, res) => {
-    res.json({ user: store.sanitizeUser(req.authUser!) });
+    const user = req.authUser!;
+    const reqUsername = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+    if (reqUsername && isValidUsername(reqUsername)) {
+      user.username = reqUsername;
+      store.persistVault();
+    }
+    res.json({ user: store.sanitizeUser(user) });
   });
 
   // --- AUTH: 6. Telegram Bot Registration & Verification ---
   app.post('/api/auth/telegram/init', (req, res) => {
     const usernameHint = String(req.body?.username || 'TelegramPlayer').trim().slice(0, 24);
+    const cleanHint = isValidUsername(usernameHint) ? usernameHint : 'TelegramPlayer';
     const code = generateSixDigitCode();
     const botUsername = process.env.TELEGRAM_BOT_USERNAME || 'lenzylauncher_bot';
 
     store.telegramTickets.set(code, {
       code,
-      usernameHint: isValidUsername(usernameHint) ? usernameHint : 'TelegramPlayer',
+      usernameHint: cleanHint,
       verified: false,
       expiresAt: Date.now() + 10 * 60 * 1000,
     });
+    const ticketToken = signTicketToken('tg_auth', { code, usernameHint: cleanHint }, 600);
 
     res.json({
       code,
+      ticketToken,
       botUsername,
       deepLink: `https://t.me/${botUsername}?start=LENZY_${code}`,
       botConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN),
@@ -1106,10 +1165,18 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
 
   app.post('/api/auth/telegram/verify', async (req, res) => {
     const code = String(req.body?.code || '').trim();
+    const ticketToken = String(req.body?.ticketToken || '');
     const telegramHandle = String(req.body?.telegramHandle || '').trim().replace(/^@/, '').slice(0, 32);
-    const ticket = store.telegramTickets.get(code);
+    const memTicket = store.telegramTickets.get(code);
+    const statTicket = verifyTicketToken<{ code: string; usernameHint: string }>(ticketToken, 'tg_auth');
+    const resolvedHint =
+      memTicket && memTicket.expiresAt >= Date.now()
+        ? memTicket.usernameHint
+        : statTicket && statTicket.code === code
+          ? statTicket.usernameHint
+          : null;
 
-    if (!ticket || ticket.expiresAt < Date.now()) {
+    if (!resolvedHint) {
       res.status(400).json({ error: 'Telegram kodi muddati tugagan yoki topilmadi.' });
       return;
     }
@@ -1117,7 +1184,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
     let confirmedTgId = `tg_${crypto.createHash('sha256').update(code).digest('hex').slice(0, 10)}`;
     let confirmedChatId: string | undefined;
-    let confirmedUsername = telegramHandle || ticket.usernameHint;
+    let confirmedUsername = telegramHandle || resolvedHint;
     let telegramAvatarFilePath: string | undefined;
 
     if (botToken) {
@@ -1231,6 +1298,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     const token = signToken({
       uid: user.uid,
       email: user.email,
+      username: user.username,
       emailVerified: true,
       authMethod: 'telegram',
       type: 'session',

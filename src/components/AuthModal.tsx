@@ -1,6 +1,12 @@
 import React, { useState } from 'react';
-import { signInWithPopup } from 'firebase/auth';
-import { Lock, Mail, Send, ShieldCheck, Smartphone, X } from 'lucide-react';
+import {
+  createUserWithEmailAndPassword,
+  sendEmailVerification,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  updateProfile,
+} from 'firebase/auth';
+import { CheckCircle2, Lock, Mail, Send, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { auth, googleProvider, syncGoogleProfileToFirestore } from '../lib/firebase';
 import type { LauncherUser } from '../types';
 
@@ -11,7 +17,7 @@ interface AuthModalProps {
 }
 
 type AuthTab = 'gmail' | 'google' | 'telegram';
-type GmailMode = 'login' | 'register' | 'login_2fa';
+type GmailMode = 'login' | 'register' | 'login_2fa' | 'verify_link';
 
 export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   const [tab, setTab] = useState<AuthTab>('gmail');
@@ -20,6 +26,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
+  const [emailTicketToken, setEmailTicketToken] = useState('');
   const [enable2fa, setEnable2fa] = useState(true);
   const [codeSent, setCodeSent] = useState(false);
   const [challengeToken, setChallengeToken] = useState('');
@@ -28,6 +35,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   const [tgHintName, setTgHintName] = useState('');
   const [tgTicket, setTgTicket] = useState<{
     code: string;
+    ticketToken?: string;
     botUsername: string;
     deepLink: string;
     botConfigured: boolean;
@@ -45,7 +53,16 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
     if (!raw) return fallback;
     if (raw.includes('unauthorized-domain')) {
       const host = window.location.hostname || 'bu domen';
-      return `Google kirish uchun "${host}" domeningizni Firebase Console -> Authentication -> Settings -> Authorized domains ro‘yxatiga qo‘shishingiz kerak. Hozircha Telegram bot yoki Gmail (6-xonali) orqali bemalol kirishingiz mumkin.`;
+      return `Google kirish uchun "${host}" domeningizni Firebase Console -> Authentication -> Settings -> Authorized domains ro‘yxatiga qo‘shishingiz kerak. Yuqoridagi "Gmail" yoki "Telegram bot" orqali hoziroq kirishingiz mumkin.`;
+    }
+    if (raw.includes('auth/invalid-credential') || raw.includes('auth/wrong-password')) {
+      return 'Email yoki parol noto‘g‘ri.';
+    }
+    if (raw.includes('auth/weak-password')) {
+      return 'Parol kamida 6-8 ta belgidan iborat bo‘lishi kerak.';
+    }
+    if (raw.includes('auth/too-many-requests')) {
+      return 'Juda ko‘p urinish bo‘ldi. Biroz kutib qayta urinib ko‘ring.';
     }
     if (raw.includes('Missing or insufficient permissions')) {
       return 'Bulut profilini sinxronlashda ruxsat cheklovi yuz berdi. Qayta urinib ko‘ring.';
@@ -54,6 +71,73 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
       return 'Google oynasi yopildi. Qayta urinib ko‘ring.';
     }
     return raw;
+  }
+
+  async function completeFirebaseUserLogin(fbUser: NonNullable<typeof auth.currentUser>, desiredName?: string) {
+    if (!fbUser.email) throw new Error('Email topilmadi.');
+    const idToken = await fbUser.getIdToken(true);
+    try {
+      await syncGoogleProfileToFirestore({
+        uid: fbUser.uid,
+        email: fbUser.email,
+        displayName: desiredName || fbUser.displayName,
+        authMethod: 'gmail_code',
+      });
+    } catch {
+      // Backend sync still authorizes via Firebase ID token even if Firestore rules throttle
+    }
+    const syncRes = await fetch('/api/auth/google-sync', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${idToken}`,
+      },
+      body: JSON.stringify({ username: desiredName || fbUser.displayName || undefined }),
+    });
+    const data = await syncRes.json();
+    if (!syncRes.ok) throw new Error(data.error || 'Server bilan sinxronlash xatosi.');
+    onAuthenticated(idToken, data.user);
+    onClose();
+  }
+
+  async function startFirebaseEmailVerificationFallback() {
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanName = username.trim();
+    if (!cleanEmail.includes('@')) {
+      throw new Error('To‘g‘ri Gmail manzilini kiriting.');
+    }
+    if (password.length < 8) {
+      throw new Error('Gmail tasdiqlash yuborish uchun avval parolni (kamida 8 ta belgi) kiriting.');
+    }
+    if (cleanName.length < 2) {
+      throw new Error('O‘yinchi nikini (kamida 2 ta belgi) kiriting.');
+    }
+
+    let fbUser;
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+      fbUser = cred.user;
+      await updateProfile(fbUser, { displayName: cleanName });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('auth/email-already-in-use')) {
+        const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
+        fbUser = cred.user;
+        if (fbUser.emailVerified) {
+          await completeFirebaseUserLogin(fbUser, cleanName);
+          return;
+        }
+      } else {
+        throw err;
+      }
+    }
+
+    await sendEmailVerification(fbUser);
+    setGmailMode('verify_link');
+    setErrorMsg(null);
+    setInfoMsg(
+      `${cleanEmail} pochta qutingizga tasdiqlash havolasi yuborildi (Spam papkasini ham tekshiring). Havolani bosib tasdiqlagach, pastdagi tugmani bosing.`,
+    );
   }
 
   async function handleSendGmailCode() {
@@ -67,8 +151,13 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
         body: JSON.stringify({ email, purpose: 'register' }),
       });
       const data = await res.json();
+      if (res.status === 503) {
+        await startFirebaseEmailVerificationFallback();
+        return;
+      }
       if (!res.ok) throw new Error(data.error || 'Kod yuborilmadi.');
       setCodeSent(true);
+      setEmailTicketToken(data.ticketToken || '');
       setInfoMsg(
         `6 xonali tasdiqlash kodi ${email} manziliga yuborildi. Gmail pochta qutingizni (Spam bo‘limini ham) tekshiring.`,
       );
@@ -84,10 +173,38 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
     setErrorMsg(null);
     setBusy(true);
     try {
+      if (!code.trim() || !codeSent) {
+        // Try SMTP first or seamlessly fall back to Firebase Gmail Verification
+        const sendRes = await fetch('/api/auth/email/send-code', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, purpose: 'register' }),
+        });
+        const sendData = await sendRes.json();
+        if (sendRes.status === 503) {
+          await startFirebaseEmailVerificationFallback();
+          return;
+        }
+        if (!sendRes.ok) throw new Error(sendData.error || 'Kod yuborilmadi.');
+        setCodeSent(true);
+        setEmailTicketToken(sendData.ticketToken || '');
+        setInfoMsg(
+          `6 xonali tasdiqlash kodi ${email} manziliga yuborildi. Kodni kiritib tasdiqlang.`,
+        );
+        return;
+      }
+
       const res = await fetch('/api/auth/email/register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email, code, username, password, enable2fa }),
+        body: JSON.stringify({
+          email,
+          code,
+          username,
+          password,
+          enable2fa,
+          ticketToken: emailTicketToken,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Ro‘yxatdan o‘tishda xatolik.');
@@ -95,6 +212,42 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
       onClose();
     } catch (err) {
       setErrorMsg(formatFriendlyError(err, 'Xatolik yuz berdi.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCheckEmailLinkVerified() {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const fbUser = auth.currentUser;
+      if (!fbUser) {
+        throw new Error('Sessiya topilmadi. Qayta urinib ko‘ring.');
+      }
+      await fbUser.reload();
+      if (!fbUser.emailVerified) {
+        setErrorMsg('Gmail havolasi hali tasdiqlanmagan. Pochta qutingizdagi havolani bosib, qayta urinib ko‘ring.');
+        return;
+      }
+      await completeFirebaseUserLogin(fbUser, username.trim() || fbUser.displayName || undefined);
+    } catch (err) {
+      setErrorMsg(formatFriendlyError(err, 'Tasdiqlashni tekshirishda xatolik.'));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleResendEmailLink() {
+    setErrorMsg(null);
+    setBusy(true);
+    try {
+      const fbUser = auth.currentUser;
+      if (!fbUser) throw new Error('Sessiya topilmadi.');
+      await sendEmailVerification(fbUser);
+      setInfoMsg('Tasdiqlash havolasi qaytadan yuborildi. Gmail (yoki Spam) bo‘limini tekshiring.');
+    } catch (err) {
+      setErrorMsg(formatFriendlyError(err, 'Havola yuborishda xatolik.'));
     } finally {
       setBusy(false);
     }
@@ -111,24 +264,41 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
         body: JSON.stringify({ email, password }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Kirishda xatolik.');
-      if (data.requires2fa) {
-        setChallengeToken(data.challengeToken);
-        setCode('');
-        setGmailMode('login_2fa');
-        if (data.deliveryMode === 'telegram') {
-          setInfoMsg('2FA tasdiqlash kodi ulangan Telegram botingizga yuborildi!');
-        } else if (data.deliveryMode === 'smtp') {
-          setInfoMsg('2FA: Gmail pochtangizga yuborilgan 6 xonali kodni yoki Authenticator kodini kiriting.');
+      if (res.ok) {
+        if (data.requires2fa) {
+          setChallengeToken(data.challengeToken);
+          setCode('');
+          setGmailMode('login_2fa');
+          if (data.deliveryMode === 'telegram') {
+            setInfoMsg('2FA tasdiqlash kodi ulangan Telegram botingizga yuborildi!');
+          } else if (data.deliveryMode === 'smtp') {
+            setInfoMsg('2FA: Gmail pochtangizga yuborilgan 6 xonali kodni yoki Authenticator kodini kiriting.');
+          } else {
+            setInfoMsg('2FA: Google Authenticator ilovasidagi 6 xonali kodni kiriting.');
+          }
         } else {
-          setInfoMsg('2FA: Google Authenticator ilovasidagi 6 xonali kodni kiriting.');
+          onAuthenticated(data.token, data.user);
+          onClose();
         }
-      } else {
-        onAuthenticated(data.token, data.user);
-        onClose();
+        return;
       }
+
+      // If not found in ephemeral server store (e.g. serverless restart or registered via Firebase), authenticate via Firebase Email Auth
+      if (res.status === 401) {
+        const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+        if (!cred.user.emailVerified) {
+          await sendEmailVerification(cred.user);
+          setGmailMode('verify_link');
+          setInfoMsg(`${email} pochtangizga tasdiqlash havolasi yuborildi. Uni bosib keyin kirishni bosing.`);
+          return;
+        }
+        await completeFirebaseUserLogin(cred.user, cred.user.displayName || undefined);
+        return;
+      }
+
+      throw new Error(data.error || 'Kirishda xatolik.');
     } catch (err) {
-      setErrorMsg(formatFriendlyError(err, 'Xatolik yuz berdi.'));
+      setErrorMsg(formatFriendlyError(err, 'Email yoki parol noto‘g‘ri.'));
     } finally {
       setBusy(false);
     }
@@ -163,11 +333,16 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
       const fbUser = cred.user;
       if (!fbUser.email) throw new Error('Google hisobidan email olinmadi.');
       const idToken = await fbUser.getIdToken();
-      await syncGoogleProfileToFirestore({
-        uid: fbUser.uid,
-        email: fbUser.email,
-        displayName: fbUser.displayName,
-      });
+      try {
+        await syncGoogleProfileToFirestore({
+          uid: fbUser.uid,
+          email: fbUser.email,
+          displayName: fbUser.displayName,
+          authMethod: 'google',
+        });
+      } catch {
+        // Non-blocking cloud write
+      }
       const syncRes = await fetch('/api/auth/google-sync', {
         method: 'POST',
         headers: {
@@ -213,7 +388,11 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
       const res = await fetch('/api/auth/telegram/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: tgTicket.code, telegramHandle: tgHandle || tgHintName }),
+        body: JSON.stringify({
+          code: tgTicket.code,
+          ticketToken: tgTicket.ticketToken,
+          telegramHandle: tgHandle || tgHintName,
+        }),
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Telegram tasdiqlanmadi.');
@@ -272,7 +451,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                   : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
               }`}
             >
-              Gmail (6-xonali)
+              Gmail / Email
             </button>
             <button
               type="button"
@@ -305,17 +484,17 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                 <div className="flex flex-wrap gap-2 pt-1">
                   <button
                     type="button"
+                    onClick={() => { setTab('gmail'); setErrorMsg(null); }}
+                    className="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-semibold"
+                  >
+                    Gmail / Email orqali kirish
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => { setTab('telegram'); setErrorMsg(null); }}
                     className="px-2.5 py-1 rounded-md bg-sky-600 text-white text-xs font-semibold"
                   >
                     Telegram bot orqali kirish
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => { setTab('gmail'); setErrorMsg(null); }}
-                    className="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-semibold"
-                  >
-                    Gmail (6-xonali) orqali kirish
                   </button>
                 </div>
               )}
@@ -330,7 +509,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
 
           {tab === 'gmail' && (
             <div className="space-y-4">
-              {gmailMode !== 'login_2fa' && (
+              {gmailMode !== 'login_2fa' && gmailMode !== 'verify_link' && (
                 <div className="flex items-center gap-4 text-sm border-b border-zinc-200 dark:border-zinc-800 pb-2">
                   <button
                     type="button"
@@ -387,22 +566,23 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                        6 xonali Gmail kodi
-                      </label>
-                      <input
-                        type="text"
-                        inputMode="numeric"
-                        maxLength={6}
-                        required
-                        value={code}
-                        onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
-                        placeholder="123456"
-                        className="w-full px-3 py-2.5 text-sm font-mono tracking-widest rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0E11] focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                      />
-                    </div>
-                    <div>
+                    {codeSent && (
+                      <div>
+                        <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                          6 xonali Gmail kodi
+                        </label>
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={code}
+                          onChange={(e) => setCode(e.target.value.replace(/\D/g, ''))}
+                          placeholder="123456"
+                          className="w-full px-3 py-2.5 text-sm font-mono tracking-widest rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0E11] focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                        />
+                      </div>
+                    )}
+                    <div className={codeSent ? '' : 'sm:col-span-2'}>
                       <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
                         O‘yinchi niki (Username)
                       </label>
@@ -452,9 +632,46 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                     disabled={busy}
                     className="w-full py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition-colors disabled:opacity-50"
                   >
-                    {busy ? 'Tekshirilmoqda...' : 'Tasdiqlash va Ro‘yxatdan o‘tish'}
+                    {busy ? 'Yuborilmoqda...' : 'Tasdiqlash va Ro‘yxatdan o‘tish'}
                   </button>
                 </form>
+              )}
+
+              {gmailMode === 'verify_link' && (
+                <div className="space-y-4 py-1">
+                  <div className="flex items-center gap-2 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
+                    <CheckCircle2 className="w-5 h-5" />
+                    <span>Gmail pochta tasdiqlash</span>
+                  </div>
+                  <p className="text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
+                    <strong>{email}</strong> manzilingizga Google/Firebase tasdiqlash xabari yuborildi. Xabar ichidagi havolani bosing va so‘ng quyidagi tugmani bosing:
+                  </p>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={handleCheckEmailLinkVerified}
+                    className="w-full py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition-colors disabled:opacity-50"
+                  >
+                    {busy ? 'Tekshirilmoqda...' : 'Gmail tasdiqlandi — Hisobga kirish'}
+                  </button>
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={handleResendEmailLink}
+                      className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium"
+                    >
+                      Havolani qayta yuborish
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setGmailMode('register'); setErrorMsg(null); setInfoMsg(null); }}
+                      className="text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                    >
+                      Orqaga
+                    </button>
+                  </div>
+                </div>
               )}
 
               {gmailMode === 'login' && (
