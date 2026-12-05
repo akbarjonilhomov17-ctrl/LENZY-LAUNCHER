@@ -1,0 +1,6 @@
+{
+  "name": "LenzyLauncher",
+  "description": "O'zbekcha Minecraft launcher — tezkor o'yin fayllari, modlar, mod papkalar, shedrlar, maplar, LAN sinxronizatsiya, hamyon va 2FA himoyasi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

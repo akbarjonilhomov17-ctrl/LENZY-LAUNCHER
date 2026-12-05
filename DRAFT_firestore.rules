@@ -1,0 +1,228 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Global Hardened Primitives ---
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email in ['akbarjonilhomov17@gmail.com', 'lenzydev@gmail.com'] ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'username', 'email', 'authMethod', 'role',
+          'balanceUzs', 'twoFactorEnabled', 'skinId', 'ramMb',
+          'theme', 'plan', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'username', 'email', 'authMethod', 'role',
+          'balanceUzs', 'twoFactorEnabled', 'skinId', 'ramMb',
+          'theme', 'plan', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.username is string && data.username.size() >= 2 && data.username.size() <= 32
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 120
+        && data.authMethod in ['google', 'gmail_code', 'telegram']
+        && data.role in ['user', 'admin']
+        && data.balanceUzs is number && data.balanceUzs >= 0 && data.balanceUzs <= 1000000000
+        && data.twoFactorEnabled is bool
+        && data.skinId is string && data.skinId.size() >= 1 && data.skinId.size() <= 64
+        && data.ramMb is number && data.ramMb >= 1024 && data.ramMb <= 32768
+        && data.theme in ['dark', 'light']
+        && data.plan in ['free', 'plus', 'pro']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidFriendLink(data) {
+      return data.keys().hasAll(['ownerId', 'friendUid', 'friendName', 'status', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'friendUid', 'friendName', 'status', 'createdAt'])
+        && isValidId(data.ownerId)
+        && isValidId(data.friendUid)
+        && data.friendName is string && data.friendName.size() >= 2 && data.friendName.size() <= 32
+        && data.status in ['pending', 'accepted']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidWalletTransaction(data) {
+      return data.keys().hasAll([
+          'ownerId', 'txType', 'method', 'amountUzs', 'currency',
+          'status', 'reference', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'txType', 'method', 'amountUzs', 'currency',
+          'status', 'reference', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.txType in ['topup_fiat', 'topup_crypto', 'purchase']
+        && data.method is string && data.method.size() >= 2 && data.method.size() <= 40
+        && data.amountUzs is number && data.amountUzs > 0 && data.amountUzs <= 50000000
+        && data.currency in ['UZS', 'USDT', 'TON', 'BTC', 'ETH', 'USD']
+        && data.status in ['pending', 'completed', 'rejected']
+        && data.reference is string && data.reference.size() >= 2 && data.reference.size() <= 128
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnnouncement(data) {
+      return data.keys().hasAll(['title', 'body', 'authorEmail', 'published', 'createdAt'])
+        && data.keys().hasOnly(['title', 'body', 'authorEmail', 'published', 'createdAt'])
+        && data.title is string && data.title.size() >= 2 && data.title.size() <= 120
+        && data.body is string && data.body.size() >= 4 && data.body.size() <= 1000
+        && data.authorEmail is string && data.authorEmail.size() >= 3 && data.authorEmail.size() <= 120
+        && data.published is bool
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+    match /admins/{adminUid} {
+      allow get: if isValidId(adminUid) && (isOwner(adminUid) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin() || (isSignedIn() && resource.data.uid == request.auth.uid);
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().role == 'user'
+        && incoming().plan == 'free'
+        && incoming().balanceUzs == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'username', 'twoFactorEnabled', 'skinId', 'ramMb', 'theme', 'updatedAt'
+            ])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Master Gate Subcollection: Friends
+      match /friends/{friendId} {
+        allow get: if isValidId(userId) && isValidId(friendId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(friendId)
+          && isOwner(userId)
+          && isValidFriendLink(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(friendId)
+          && isValidFriendLink(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            isAdmin() ||
+            (
+              isOwner(userId)
+              && existing().status != 'accepted'
+              && incoming().diff(existing()).affectedKeys().hasOnly(['status'])
+            )
+          );
+
+        allow delete: if isValidId(userId) && isValidId(friendId) && (isOwner(userId) || isAdmin());
+      }
+
+      // Master Gate Subcollection: Wallet Transactions
+      match /transactions/{txId} {
+        allow get: if isValidId(userId) && isValidId(txId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(txId)
+          && isOwner(userId)
+          && isValidWalletTransaction(incoming())
+          && incoming().ownerId == request.auth.uid
+          && incoming().status == 'pending'
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(txId)
+          && isValidWalletTransaction(incoming())
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && isAdmin();
+
+        allow delete: if false;
+      }
+    }
+
+    match /adminAnnouncements/{announcementId} {
+      allow get: if isValidId(announcementId) && (isAdmin() || (isSignedIn() && resource.data.published == true));
+      allow list: if isAdmin() || (isSignedIn() && resource.data.published == true);
+      allow create: if isValidId(announcementId)
+        && isAdmin()
+        && isValidAnnouncement(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isValidId(announcementId)
+        && isAdmin()
+        && isValidAnnouncement(incoming())
+        && incoming().createdAt == existing().createdAt
+        && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'published']);
+      allow delete: if isValidId(announcementId) && isAdmin();
+    }
+  }
+}
