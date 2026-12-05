@@ -208,3 +208,45 @@ export interface AuditLogEntry {
   detail: string;
   createdAt: string;
 }
+
+export interface DesktopLaunchProgress {
+  percent: number;
+  stage: string;
+  detail?: string;
+}
+
+export interface LenzyDesktopBridge {
+  isDesktop: boolean;
+  platform: string;
+  launchMinecraft: (payload: {
+    versionId: string;
+    username: string;
+    ramMb: number;
+    serverAddress?: string;
+    mods: Array<{
+      id: string;
+      slug: string;
+      title: string;
+      filename: string;
+      url: string;
+      targetFolder: string;
+    }>;
+  }) => Promise<{ ok: boolean; pid?: number; mcVersion: string; loader: string; mcDir: string }>;
+  openMcDir: () => Promise<string>;
+  onLaunchProgress: (callback: (data: DesktopLaunchProgress) => void) => () => void;
+  onDeepLinkLaunch: (
+    callback: (data: {
+      versionId: string;
+      username: string;
+      ramMb: number;
+      serverAddress?: string;
+    }) => void,
+  ) => () => void;
+}
+
+declare global {
+  interface Window {
+    lenzyDesktop?: LenzyDesktopBridge;
+  }
+}
+

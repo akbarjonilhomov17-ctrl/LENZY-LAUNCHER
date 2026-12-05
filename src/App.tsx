@@ -83,6 +83,13 @@ export default function App() {
   const [launchProgress, setLaunchProgress] = useState(0);
   const [launchStepText, setLaunchStepText] = useState('');
   const [realLaunchSession, setRealLaunchSession] = useState<RealLaunchSession | null>(null);
+  const [githubRepo, setGithubRepo] = useState<string>(() => {
+    try {
+      return localStorage.getItem('lenzy_github_repo') || (import.meta.env.VITE_GITHUB_REPO as string) || '';
+    } catch {
+      return '';
+    }
+  });
 
   const wsRef = useRef<WebSocket | null>(null);
   const launchAreaRef = useRef<HTMLDivElement | null>(null);
@@ -143,14 +150,15 @@ export default function App() {
     }
   }, [theme]);
 
-  // Initial public data fetch
+  // Initial public data fetch + Electron desktop listeners
   useEffect(() => {
     void (async () => {
       try {
-        const [verRes, updRes, srvRes] = await Promise.all([
+        const [verRes, updRes, srvRes, cfgRes] = await Promise.all([
           fetch('/api/versions'),
           fetch('/api/updates'),
           fetch('/api/servers'),
+          fetch('/api/settings/public'),
         ]);
         if (verRes.ok) {
           const d = await verRes.json();
@@ -166,10 +174,33 @@ export default function App() {
           setServers(d.servers || []);
           setLanRooms(d.lanRooms || []);
         }
+        if (cfgRes.ok) {
+          const d = await cfgRes.json();
+          if (d.githubRepo) {
+            setGithubRepo((prev) => prev || d.githubRepo);
+          }
+        }
       } catch {
         // Non-blocking initial load
       }
     })();
+
+    const desktop = window.lenzyDesktop;
+    if (!desktop?.isDesktop) return;
+
+    const unsubProg = desktop.onLaunchProgress((prog) => {
+      setLaunchProgress(prog.percent);
+      setLaunchStepText(prog.detail ? `${prog.stage} · ${prog.detail}` : prog.stage);
+    });
+    const unsubDeep = desktop.onDeepLinkLaunch((dl) => {
+      setLaunching(true);
+      setLaunchProgress(15);
+      setLaunchStepText(`lenzylauncher:// orqali ${dl.versionId} ishga tushmoqda...`);
+    });
+    return () => {
+      unsubProg();
+      unsubDeep();
+    };
   }, []);
 
   // Listen to Firebase Google Auth state across reloads
@@ -397,15 +428,37 @@ export default function App() {
         coopRoomId: coopRoom?.id,
         installedPackageIds: installedPackages,
       };
-      setRealLaunchSession(sessionObj);
+      if (window.lenzyDesktop?.isDesktop) {
+        setLaunchProgress(40);
+        setLaunchStepText(`Kompyuter ilovasi ${spec.resolvedMojangVersion} fayllarini yuklamoqda...`);
+        const desktopResult = await window.lenzyDesktop.launchMinecraft({
+          versionId: launchVer,
+          username: playerName,
+          ramMb: playerRam,
+          serverAddress: targetAddress,
+          mods: spec.mods,
+        });
+        sessionObj.desktopPid = desktopResult.pid;
+        sessionObj.desktopMcDir = desktopResult.mcDir;
+        setRealLaunchSession({ ...sessionObj });
+        setLaunchProgress(100);
+        setLaunchStepText(`Haqiqiy Minecraft ${spec.resolvedMojangVersion} (${spec.loader}) ishga tushdi!`);
+        showToast(`Haqiqiy Minecraft ${spec.resolvedMojangVersion} ochildi!`);
+      } else {
+        setRealLaunchSession(sessionObj);
+        setLaunchProgress(100);
+        setLaunchStepText(`Haqiqiy Minecraft ${spec.resolvedMojangVersion} (${spec.loader}) tayyor!`);
 
-      setLaunchProgress(100);
-      setLaunchStepText(`Haqiqiy Minecraft ${spec.resolvedMojangVersion} (${spec.loader}) tayyor!`);
+        const isAndroid = /Android/i.test(navigator.userAgent || '');
+        if (!isAndroid) {
+          const protocolUri = `lenzylauncher://launch?version=${encodeURIComponent(launchVer)}&user=${encodeURIComponent(playerName)}&ram=${playerRam}${targetAddress ? `&server=${encodeURIComponent(targetAddress)}` : ''}`;
+          triggerProtocolUri(protocolUri);
+        }
 
-      const isAndroid = /Android/i.test(navigator.userAgent || '');
-      if (!isAndroid) {
-        const protocolUri = `lenzylauncher://launch?version=${encodeURIComponent(launchVer)}&user=${encodeURIComponent(playerName)}&ram=${playerRam}${targetAddress ? `&server=${encodeURIComponent(targetAddress)}` : ''}`;
-        triggerProtocolUri(protocolUri);
+        setTimeout(() => {
+          launchAreaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 120);
+        showToast(`Minecraft ${spec.resolvedMojangVersion} (${spec.loader}) yuklashga tayyor!`);
       }
 
       if (wsRef.current?.readyState === WebSocket.OPEN && user) {
@@ -416,15 +469,33 @@ export default function App() {
           }),
         );
       }
-      setTimeout(() => {
-        launchAreaRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }, 120);
-      showToast(`Minecraft ${spec.resolvedMojangVersion} (${spec.loader}) yuklashga tayyor! Windows App (.bat) ni ishga tushiring.`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Launch tayyorlashda xatolik.');
     } finally {
       setLaunching(false);
     }
+  }
+
+  async function handleSaveGithubRepo(rawRepo: string) {
+    const clean = rawRepo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
+    setGithubRepo(clean);
+    try {
+      localStorage.setItem('lenzy_github_repo', clean);
+    } catch {
+      // ignore storage failure
+    }
+    if (isAdmin && token) {
+      try {
+        await fetch('/api/settings/github-repo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ githubRepo: clean }),
+        });
+      } catch {
+        // ignore network failure
+      }
+    }
+    showToast(clean ? `GitHub repo saqlandi: ${clean}` : 'GitHub repo tozalandi.');
   }
 
   function handleToggleTheme() {
@@ -825,10 +896,12 @@ export default function App() {
                 <div ref={launchAreaRef}>
                   <RealLaunchCard
                     session={realLaunchSession}
+                    githubRepo={githubRepo}
+                    onSaveGithubRepo={handleSaveGithubRepo}
                     onRetryProtocolLaunch={() => {
                       const uri = `lenzylauncher://launch?version=${encodeURIComponent(realLaunchSession.requestedVersion)}&user=${encodeURIComponent(realLaunchSession.username)}&ram=${realLaunchSession.ramMb}${realLaunchSession.targetAddress ? `&server=${encodeURIComponent(realLaunchSession.targetAddress)}` : ''}`;
                       triggerProtocolUri(uri);
-                      showToast('lenzylauncher:// so‘rovi yuborildi. Agar ochilmasa, Windows App (.bat) ni bir marta ishga tushiring.');
+                      showToast('lenzylauncher:// so‘rovi yuborildi. Agar ochilmasa, PC App (.exe) yoki Windows Skript (.bat) ni bir marta ishga tushiring.');
                     }}
                     onClose={() => setRealLaunchSession(null)}
                   />
@@ -852,11 +925,31 @@ export default function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-3">
+                    {githubRepo ? (
+                      <a
+                        href={`https://github.com/${githubRepo}/releases/latest/download/LenzyLauncher-Setup.exe`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-semibold transition-colors shadow"
+                      >
+                        <FileDown className="w-4 h-4" />
+                        <span>PC Launcher (.exe) Yuklash</span>
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => void handleLaunchGame()}
+                        className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-semibold transition-colors shadow"
+                      >
+                        <FileDown className="w-4 h-4" />
+                        <span>PC Launcher (.exe / .bat) Tayyorlash</span>
+                      </button>
+                    )}
                     <a
                       href={`/api/download/app?os=win&version=${encodeURIComponent(activeVersion)}&username=${encodeURIComponent(user?.username || 'Player')}&ram=${user?.ramMb || 4096}&mods=${encodeURIComponent(installedPackages.join(','))}`}
-                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-semibold transition-colors"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-zinc-300 dark:border-white/15 glass-subtle text-xs sm:text-sm font-semibold hover:border-emerald-500 transition-colors"
                     >
-                      <FileDown className="w-4 h-4" />
+                      <FileDown className="w-4 h-4 text-emerald-500" />
                       <span>{t.home.downloadWin}</span>
                     </a>
                     <a

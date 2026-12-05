@@ -252,7 +252,7 @@ function broadcastWs(type: string, payload: unknown, filterFn?: (c: WsClientMeta
   }
 }
 
-async function startServer() {
+export async function createExpressApp(options?: { mountFrontend?: boolean }) {
   const app = express();
   app.set('trust proxy', 1);
   app.use(express.json({ limit: '3mb' }));
@@ -263,9 +263,28 @@ async function startServer() {
     next();
   });
 
-  // --- Health ---
+  // --- Health & Public Desktop Config ---
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'LenzyLauncher', version: LAUNCHER_UPDATE_INFO.latestVersion });
+  });
+
+  app.get('/api/settings/public', (_req, res) => {
+    res.json({ githubRepo: store.githubRepo });
+  });
+
+  app.post('/api/settings/github-repo', authenticateRequest, requireAdmin, (req: AuthedRequest, res) => {
+    const raw = String(req.body?.githubRepo || '').trim()
+      .replace(/^https?:\/\/github\.com\//i, '')
+      .replace(/\.git$/i, '')
+      .replace(/\/+$/, '');
+    if (raw && !/^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(raw)) {
+      res.status(400).json({ error: 'GitHub repo formati noto‘g‘ri (masalan: username/lenzylauncher).' });
+      return;
+    }
+    store.githubRepo = raw;
+    store.addAuditLog(req.authUser!.email, 'GITHUB_REPO_SET', raw || '(o‘chirildi)');
+    store.persistVault();
+    res.json({ githubRepo: store.githubRepo });
   });
 
   let cachedVersions: { expiresAt: number; data: typeof MINECRAFT_VERSIONS } | null = null;
@@ -1953,23 +1972,29 @@ async function startServer() {
     res.status(201).json({ announcement: ann });
   });
 
-  // --- Vite / Static Frontend Serving ---
-  const isProd = process.env.NODE_ENV === 'production';
-  if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  if (options?.mountFrontend) {
+    const isProd = process.env.NODE_ENV === 'production';
+    if (!isProd) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
+  return app;
+}
+
+async function startServer() {
+  const app = await createExpressApp({ mountFrontend: true });
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
 
@@ -2058,7 +2083,9 @@ async function startServer() {
   });
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start LenzyLauncher server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start LenzyLauncher server:', err);
+    process.exit(1);
+  });
+}

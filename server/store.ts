@@ -221,7 +221,9 @@ export const SERVICES_CATALOG: ServiceOffer[] = [
   },
 ];
 
-const VAULT_FILE = path.resolve(process.cwd(), 'data', 'lenzy-vault.enc');
+const VAULT_FILE = process.env.VERCEL
+  ? '/tmp/.lenzy-vault.enc'
+  : path.resolve(process.cwd(), 'data', 'lenzy-vault.enc');
 
 class LenzyStore {
   users = new Map<string, StoredUser>();
@@ -244,6 +246,7 @@ class LenzyStore {
   presence = new Map<string, { status: PresenceStatus; version?: string; updatedAt: string }>();
   lanRooms = new Map<string, LanRoomEntry>();
   coopRooms = new Map<string, CoopRoomEntry>();
+  githubRepo: string = process.env.GITHUB_REPO?.trim() || '';
   onlineServers: OnlineServerEntry[] = [
     {
       id: 'srv-lenzycraft',
@@ -380,7 +383,11 @@ class LenzyStore {
         transactions?: WalletTransaction[];
         announcements?: AnnouncementEntry[];
         auditLogs?: AuditLogEntry[];
+        githubRepo?: string;
       };
+      if (typeof parsed.githubRepo === 'string' && parsed.githubRepo) {
+        this.githubRepo = parsed.githubRepo;
+      }
       if (parsed.users) {
         this.users = new Map(
           parsed.users.map(([uid, u]) => [
@@ -416,6 +423,7 @@ class LenzyStore {
         transactions: this.transactions,
         announcements: this.announcements,
         auditLogs: this.auditLogs.slice(0, 200),
+        githubRepo: this.githubRepo,
       });
       fs.writeFileSync(VAULT_FILE, encryptSensitiveString(payload), 'utf8');
     } catch {

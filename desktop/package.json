@@ -1,0 +1,86 @@
+{
+  "name": "lenzylauncher-desktop",
+  "version": "2.5.2",
+  "description": "LenzyLauncher — Haqiqiy Minecraft Desktop Ilovasi (Windows, macOS, Linux)",
+  "main": "main.cjs",
+  "author": "LenzyDev",
+  "license": "Apache-2.0",
+  "scripts": {
+    "prepare:icon": "node build-icon.mjs",
+    "build:win": "node build-icon.mjs && electron-builder --win nsis portable",
+    "build:linux": "node build-icon.mjs && electron-builder --linux AppImage",
+    "build:mac": "node build-icon.mjs && electron-builder --mac dmg"
+  },
+  "dependencies": {
+    "adm-zip": "^0.5.16"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "uz.lenzy.launcher",
+    "productName": "LenzyLauncher",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.cjs",
+      "preload.cjs",
+      "mcRunner.cjs",
+      "app/**/*",
+      "build/**/*"
+    ],
+    "protocols": [
+      {
+        "name": "LenzyLauncher Protocol",
+        "schemes": [
+          "lenzylauncher"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
+      "icon": "build/icon.ico",
+      "artifactName": "LenzyLauncher-${target}.${ext}"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "LenzyLauncher",
+      "artifactName": "LenzyLauncher-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "LenzyLauncher-Portable.${ext}"
+    },
+    "linux": {
+      "target": "AppImage",
+      "category": "Game",
+      "icon": "build/icon.png",
+      "artifactName": "LenzyLauncher-Linux.${ext}"
+    },
+    "mac": {
+      "target": "dmg",
+      "category": "public.app-category.games",
+      "icon": "build/icon.png",
+      "artifactName": "LenzyLauncher-macOS.${ext}"
+    }
+  }
+}

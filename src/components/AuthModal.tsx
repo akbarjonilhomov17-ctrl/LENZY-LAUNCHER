@@ -43,6 +43,10 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   function formatFriendlyError(err: unknown, fallback: string): string {
     const raw = err instanceof Error ? err.message : String(err || '');
     if (!raw) return fallback;
+    if (raw.includes('unauthorized-domain')) {
+      const host = window.location.hostname || 'bu domen';
+      return `Google kirish uchun "${host}" domeningizni Firebase Console -> Authentication -> Settings -> Authorized domains ro‘yxatiga qo‘shishingiz kerak. Hozircha Telegram bot yoki Gmail (6-xonali) orqali bemalol kirishingiz mumkin.`;
+    }
     if (raw.includes('Missing or insufficient permissions')) {
       return 'Bulut profilini sinxronlashda ruxsat cheklovi yuz berdi. Qayta urinib ko‘ring.';
     }
@@ -295,8 +299,26 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
           </div>
 
           {errorMsg && (
-            <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs sm:text-sm text-red-600 dark:text-red-400 break-words overflow-hidden">
-              {errorMsg}
+            <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-xs sm:text-sm text-red-600 dark:text-red-400 break-words overflow-hidden space-y-2">
+              <p>{errorMsg}</p>
+              {errorMsg.includes('Authorized domains') && (
+                <div className="flex flex-wrap gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => { setTab('telegram'); setErrorMsg(null); }}
+                    className="px-2.5 py-1 rounded-md bg-sky-600 text-white text-xs font-semibold"
+                  >
+                    Telegram bot orqali kirish
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setTab('gmail'); setErrorMsg(null); }}
+                    className="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-semibold"
+                  >
+                    Gmail (6-xonali) orqali kirish
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

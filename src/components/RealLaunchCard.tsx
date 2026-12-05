@@ -1,10 +1,12 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
   ExternalLink,
   FileDown,
+  FolderOpen,
   Gamepad2,
+  Github,
   HardDrive,
   Laptop,
   Play,
@@ -46,20 +48,37 @@ export interface RealLaunchSession {
   coopRoomCode?: string;
   coopRoomId?: string;
   installedPackageIds: string[];
+  desktopPid?: number;
+  desktopMcDir?: string;
 }
 
 interface RealLaunchCardProps {
   session: RealLaunchSession;
+  githubRepo: string;
+  onSaveGithubRepo: (repo: string) => void;
   onRetryProtocolLaunch: () => void;
   onClose: () => void;
 }
 
 export function RealLaunchCard({
   session,
+  githubRepo,
+  onSaveGithubRepo,
   onRetryProtocolLaunch,
   onClose,
 }: RealLaunchCardProps) {
   const isAndroid = /Android/i.test(navigator.userAgent || '');
+  const isDesktop = Boolean(window.lenzyDesktop?.isDesktop);
+  const [repoInput, setRepoInput] = useState(githubRepo);
+
+  const cleanRepo = githubRepo.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '');
+  const setupExeUrl = cleanRepo
+    ? `https://github.com/${cleanRepo}/releases/latest/download/LenzyLauncher-Setup.exe`
+    : '';
+  const portableExeUrl = cleanRepo
+    ? `https://github.com/${cleanRepo}/releases/latest/download/LenzyLauncher-Portable.exe`
+    : '';
+
   const modsParam = encodeURIComponent(session.installedPackageIds.join(','));
   const winDownloadUrl = `/api/download/app?os=win&version=${encodeURIComponent(session.requestedVersion)}&username=${encodeURIComponent(session.username)}&ram=${session.ramMb}&mods=${modsParam}${session.targetAddress ? `&server=${encodeURIComponent(session.targetAddress)}` : ''}`;
   const unixDownloadUrl = `/api/download/app?os=unix&version=${encodeURIComponent(session.requestedVersion)}&username=${encodeURIComponent(session.username)}&ram=${session.ramMb}&mods=${modsParam}${session.targetAddress ? `&server=${encodeURIComponent(session.targetAddress)}` : ''}`;
@@ -72,7 +91,11 @@ export function RealLaunchCard({
         <div className="space-y-1 min-w-0">
           <div className="flex flex-wrap items-center gap-2 text-xs text-emerald-500 font-semibold">
             <CheckCircle2 className="w-4 h-4 shrink-0" />
-            <span>Haqiqiy Minecraft {session.resolvedMojangVersion} ({session.loader}) yuklashga tayyor</span>
+            <span>
+              {session.desktopPid
+                ? `Haqiqiy Minecraft ${session.resolvedMojangVersion} (${session.loader}) ishga tushdi (PID ${session.desktopPid})`
+                : `Haqiqiy Minecraft ${session.resolvedMojangVersion} (${session.loader}) yuklashga tayyor`}
+            </span>
             {session.fabricLoaderVersion && (
               <span className="font-mono text-zinc-400">
                 · Fabric {session.fabricLoaderVersion}
@@ -143,42 +166,129 @@ export function RealLaunchCard({
         </div>
       </div>
 
-      {/* Real Native App Launcher Controls */}
-      <div className="p-4 sm:p-5 rounded-xl border border-emerald-500/30 bg-emerald-500/5 space-y-4">
-        <div className="flex items-center gap-2 text-sm font-bold text-emerald-600 dark:text-emerald-400">
-          {isAndroid ? <Smartphone className="w-4 h-4" /> : <Laptop className="w-4 h-4" />}
-          <span>
-            {isAndroid
-              ? 'Android qurilmada haqiqiy Minecraft / PojavLauncher ga kirish'
-              : 'Kompyuterda haqiqiy Minecraftni yuklash va ochish'}
-          </span>
-        </div>
-
-        {!isAndroid ? (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs text-zinc-600 dark:text-zinc-300">
-            <div className="p-3 rounded-xl border border-white/10 bg-black/20 space-y-1">
-              <div className="font-bold text-emerald-400">1-qadam: Dasturni yuklang</div>
-              <p>Pastdagi <strong>Windows App (.bat)</strong> tugmasini bosib yuklab oling va faylni oching.</p>
-            </div>
-            <div className="p-3 rounded-xl border border-white/10 bg-black/20 space-y-1">
-              <div className="font-bold text-emerald-400">2-qadam: Avtomatik yuklash</div>
-              <p>Java 21, Mojang {session.resolvedMojangVersion}, Fabric va barcha modlaringiz avtomatik yuklanadi.</p>
-            </div>
-            <div className="p-3 rounded-xl border border-white/10 bg-black/20 space-y-1">
-              <div className="font-bold text-emerald-400">3-qadam: Haqiqiy o‘yin</div>
-              <p>Minecraft oynasi ochiladi va Desktopga yorliq + <code className="font-mono">lenzylauncher://</code> ulanadi.</p>
-            </div>
+      {/* Desktop App Action Area */}
+      {isDesktop ? (
+        <div className="p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/5 flex flex-wrap items-center justify-between gap-3">
+          <div className="text-xs text-zinc-600 dark:text-zinc-300">
+            Haqiqiy Minecraft kompyuteringizda ishga tushirildi ({session.desktopMcDir || '%APPDATA%\\.lenzymc'}).
           </div>
-        ) : (
-          <p className="text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
-            Android telefonda Java Edition versiyalarini o‘ynash uchun <strong>PojavLauncher</strong> ilovasi kerak.
-            Minecraft ilovasi yoki PojavLauncher o‘rnatilgan bo‘lsa quyidagi tugma orqali to‘g‘ridan-to‘g‘ri kiring:
-          </p>
-        )}
+          <button
+            type="button"
+            onClick={() => void window.lenzyDesktop?.openMcDir()}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-xl border border-emerald-500/40 text-emerald-500 text-xs font-semibold hover:bg-emerald-500/10"
+          >
+            <FolderOpen className="w-4 h-4" />
+            <span>.lenzymc papkasini ochish</span>
+          </button>
+        </div>
+      ) : (
+        <div className="p-4 sm:p-5 rounded-xl border border-emerald-500/30 bg-emerald-500/5 space-y-4">
+          <div className="flex items-center gap-2 text-sm font-bold text-emerald-600 dark:text-emerald-400">
+            {isAndroid ? <Smartphone className="w-4 h-4" /> : <Laptop className="w-4 h-4" />}
+            <span>
+              {isAndroid
+                ? 'Android qurilmada haqiqiy Minecraft / PojavLauncher ga kirish'
+                : 'PC Launcher (.exe) va tezkor Windows yuklovchi'}
+            </span>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {isAndroid ? (
+          {!isAndroid ? (
             <>
+              {/* GitHub Releases PC .exe Builder & Direct Download */}
+              <div className="p-4 rounded-xl border border-white/10 bg-black/25 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                    <Github className="w-4 h-4 text-emerald-400" />
+                    <span>GitHub orqali PC dastur (.exe) yuklab olish</span>
+                  </div>
+                  <span className="text-[11px] font-mono text-emerald-400">
+                    LenzyLauncher-Setup.exe
+                  </span>
+                </div>
+
+                <p className="text-xs text-zinc-300 leading-relaxed">
+                  Saytni GitHub’ga yuklaganingizda (<strong>Actions → Build LenzyLauncher PC (.exe)</strong>) avtomatik tarzda tayyor{' '}
+                  <code className="font-mono text-emerald-300">LenzyLauncher-Setup.exe</code> va{' '}
+                  <code className="font-mono text-emerald-300">LenzyLauncher-Portable.exe</code> yaratiladi. GitHub repo nomingizni kiriting:
+                </p>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={repoInput}
+                    onChange={(e) => setRepoInput(e.target.value)}
+                    placeholder="username/lenzylauncher"
+                    className="flex-1 px-3 py-2 rounded-lg border border-white/15 bg-black/40 text-xs font-mono text-zinc-100 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => onSaveGithubRepo(repoInput)}
+                    className="px-4 py-2 rounded-lg bg-zinc-100 text-zinc-900 hover:bg-white text-xs font-bold whitespace-nowrap"
+                  >
+                    Repo saqlash
+                  </button>
+                </div>
+
+                {cleanRepo && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <a
+                      href={setupExeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold transition-colors shadow-lg"
+                    >
+                      <FileDown className="w-4 h-4" />
+                      <span>PC Launcher Yuklash (.exe Setup)</span>
+                    </a>
+                    <a
+                      href={portableExeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/10 text-xs sm:text-sm font-semibold transition-colors"
+                    >
+                      <FileDown className="w-4 h-4" />
+                      <span>Portable (.exe)</span>
+                    </a>
+                    <a
+                      href={`https://github.com/${cleanRepo}/actions`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 text-xs text-zinc-300 hover:text-white underline"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>GitHub Actions / Releases</span>
+                    </a>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                <a
+                  href={winDownloadUrl}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-white text-xs sm:text-sm font-semibold transition-colors border border-white/10"
+                >
+                  <FileDown className="w-4 h-4 text-emerald-400" />
+                  <span>Tezkor Windows Skript (.bat)</span>
+                </a>
+                <a
+                  href={unixDownloadUrl}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-zinc-300 dark:border-white/15 glass-subtle text-xs sm:text-sm font-semibold hover:border-emerald-500 transition-colors"
+                >
+                  <FileDown className="w-4 h-4 text-emerald-500" />
+                  <span>Linux / macOS (.sh)</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={onRetryProtocolLaunch}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-emerald-500/40 text-emerald-600 dark:text-emerald-400 text-xs sm:text-sm font-semibold hover:bg-emerald-500/10 transition-colors"
+                >
+                  <Play className="w-4 h-4 fill-current" />
+                  <span>O‘rnatilgan Launcherni ochish (lenzylauncher://)</span>
+                </button>
+              </div>
+            </>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2.5">
               <a
                 href="intent://#Intent;package=net.kdt.pojavlaunch;end"
                 target="_top"
@@ -204,47 +314,24 @@ export function RealLaunchCard({
                 <FileDown className="w-4 h-4 text-emerald-500" />
                 <span>Pojav Profili (.json)</span>
               </a>
-            </>
-          ) : (
-            <>
-              <a
-                href={winDownloadUrl}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs sm:text-sm font-bold transition-colors shadow-lg"
-              >
-                <FileDown className="w-4 h-4" />
-                <span>Windows App Yuklash (.bat)</span>
-              </a>
-              <a
-                href={unixDownloadUrl}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-zinc-300 dark:border-white/15 glass-subtle text-xs sm:text-sm font-semibold hover:border-emerald-500 transition-colors"
-              >
-                <FileDown className="w-4 h-4 text-emerald-500" />
-                <span>Linux / macOS (.sh)</span>
-              </a>
-              <button
-                type="button"
-                onClick={onRetryProtocolLaunch}
-                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-emerald-500/40 text-emerald-600 dark:text-emerald-400 text-xs sm:text-sm font-semibold hover:bg-emerald-500/10 transition-colors"
-              >
-                <Play className="w-4 h-4 fill-current" />
-                <span>O‘rnatilgan Launcherni ochish (lenzylauncher://)</span>
-              </button>
-            </>
+            </div>
           )}
 
           {session.clientJarUrl && (
-            <a
-              href={session.clientJarUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-300/70 dark:border-white/10 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:text-emerald-500"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>Original client.jar</span>
-            </a>
+            <div>
+              <a
+                href={session.clientJarUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-zinc-300/70 dark:border-white/10 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:text-emerald-500"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Original Mojang client.jar</span>
+              </a>
+            </div>
           )}
         </div>
-      </div>
+      )}
 
       {/* Direct Modrinth .jar downloads */}
       {session.mods.length > 0 && (
