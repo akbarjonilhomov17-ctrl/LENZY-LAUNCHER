@@ -243,6 +243,14 @@ class LenzyStore {
   emailTickets = new Map<string, EmailVerificationTicket>();
   telegramTickets = new Map<string, TelegramAuthTicket>();
   telegram2faTickets = new Map<string, Telegram2faLinkTicket>();
+  verifiedTelegramCodes = new Map<
+    string,
+    { telegramId: string; chatId: string; username: string; avatarFilePath?: string; verifiedAt: number }
+  >();
+  verifiedTelegram2faCodes = new Map<
+    string,
+    { telegramId: string; chatId: string; username: string; verifiedAt: number }
+  >();
   presence = new Map<string, { status: PresenceStatus; version?: string; updatedAt: string }>();
   lanRooms = new Map<string, LanRoomEntry>();
   coopRooms = new Map<string, CoopRoomEntry>();
@@ -372,7 +380,6 @@ class LenzyStore {
   }
 
   private loadEncryptedVaultIfConfigured() {
-    if (!process.env.ENCRYPTION_KEY || process.env.ENCRYPTION_KEY.length < 16) return;
     try {
       if (!fs.existsSync(VAULT_FILE)) return;
       const raw = fs.readFileSync(VAULT_FILE, 'utf8');
@@ -413,7 +420,6 @@ class LenzyStore {
   }
 
   persistVault() {
-    if (!process.env.ENCRYPTION_KEY || process.env.ENCRYPTION_KEY.length < 16) return;
     try {
       const dir = path.dirname(VAULT_FILE);
       if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -459,9 +465,25 @@ class LenzyStore {
       if (
         user.username.toLowerCase() === clean ||
         user.email.toLowerCase() === clean ||
-        user.uid.toLowerCase() === clean
+        user.uid.toLowerCase() === clean ||
+        (user.telegramHandle && user.telegramHandle.toLowerCase() === clean.replace(/^@/, ''))
       ) {
         return user;
+      }
+    }
+    return undefined;
+  }
+
+  findUserByTelegramChatOrHandle(chatId?: string, handle?: string): StoredUser | undefined {
+    const cleanHandle = (handle || '').trim().replace(/^@/, '').toLowerCase();
+    for (const user of this.users.values()) {
+      if (cleanHandle && user.telegramHandle?.toLowerCase() === cleanHandle) return user;
+      if (chatId && user.telegramChatIdEnc) {
+        try {
+          if (decryptSensitiveString(user.telegramChatIdEnc) === chatId) return user;
+        } catch {
+          // ignore
+        }
       }
     }
     return undefined;

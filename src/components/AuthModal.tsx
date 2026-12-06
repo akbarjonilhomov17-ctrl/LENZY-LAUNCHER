@@ -1,12 +1,6 @@
-import React, { useState } from 'react';
-import {
-  createUserWithEmailAndPassword,
-  sendEmailVerification,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  updateProfile,
-} from 'firebase/auth';
-import { CheckCircle2, Lock, Mail, Send, ShieldCheck, Smartphone, X } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { signInWithPopup } from 'firebase/auth';
+import { CheckCircle2, ExternalLink, Lock, Mail, Send, ShieldCheck, Smartphone, X } from 'lucide-react';
 import { auth, googleProvider, syncGoogleProfileToFirestore } from '../lib/firebase';
 import type { LauncherUser } from '../types';
 
@@ -17,7 +11,7 @@ interface AuthModalProps {
 }
 
 type AuthTab = 'gmail' | 'google' | 'telegram';
-type GmailMode = 'login' | 'register' | 'login_2fa' | 'verify_link';
+type GmailMode = 'login' | 'register' | 'login_2fa';
 
 export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   const [tab, setTab] = useState<AuthTab>('gmail');
@@ -27,9 +21,19 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [emailTicketToken, setEmailTicketToken] = useState('');
-  const [enable2fa, setEnable2fa] = useState(true);
+  const [enable2fa, setEnable2fa] = useState(false);
   const [codeSent, setCodeSent] = useState(false);
   const [challengeToken, setChallengeToken] = useState('');
+
+  const [capabilities, setCapabilities] = useState<{
+    smtpConfigured: boolean;
+    telegramBotConfigured: boolean;
+    botUsername: string;
+  }>({
+    smtpConfigured: false,
+    telegramBotConfigured: false,
+    botUsername: 'lenzylauncher_bot',
+  });
 
   // Telegram state
   const [tgHintName, setTgHintName] = useState('');
@@ -46,6 +50,57 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
+  useEffect(() => {
+    if (!open) return;
+    void (async () => {
+      try {
+        const res = await fetch('/api/auth/capabilities');
+        if (res.ok) {
+          const data = await res.json();
+          setCapabilities({
+            smtpConfigured: Boolean(data.smtpConfigured),
+            telegramBotConfigured: Boolean(data.telegramBotConfigured),
+            botUsername: data.botUsername || 'lenzylauncher_bot',
+          });
+        }
+      } catch {
+        // Non-blocking capabilities lookup
+      }
+    })();
+  }, [open]);
+
+  // Auto-poll Telegram bot verification when bot token is active on server
+  useEffect(() => {
+    if (!open || tab !== 'telegram' || !tgTicket || !tgTicket.botConfigured) return;
+    let stopped = false;
+    const timer = setInterval(() => {
+      if (stopped) return;
+      void (async () => {
+        try {
+          const qs = new URLSearchParams({
+            code: tgTicket.code,
+            ticketToken: tgTicket.ticketToken || '',
+          });
+          const res = await fetch(`/api/auth/telegram/status?${qs.toString()}`);
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data.verified && data.token && data.user && !stopped) {
+            stopped = true;
+            onAuthenticated(data.token, data.user);
+            onClose();
+          }
+        } catch {
+          // Retry next interval
+        }
+      })();
+    }, 2500);
+
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+    };
+  }, [open, tab, tgTicket, onAuthenticated, onClose]);
+
   if (!open) return null;
 
   function formatFriendlyError(err: unknown, fallback: string): string {
@@ -53,13 +108,13 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
     if (!raw) return fallback;
     if (raw.includes('unauthorized-domain')) {
       const host = window.location.hostname || 'bu domen';
-      return `Google kirish uchun "${host}" domeningizni Firebase Console -> Authentication -> Settings -> Authorized domains ro‘yxatiga qo‘shishingiz kerak. Yuqoridagi "Gmail" yoki "Telegram bot" orqali hoziroq kirishingiz mumkin.`;
+      return `Google kirish uchun "${host}" domeningizni Firebase Console -> Authentication -> Settings -> Authorized domains ro‘yxatiga qo‘shing. Hozircha Telegram bot yoki Email orqali darhol kirishingiz mumkin.`;
+    }
+    if (raw.includes('operation-not-allowed')) {
+      return 'Bu usul Firebase Console’da yoqilmagan. Gmail/Parol yoki Telegram bot bo‘limidan foydalaning.';
     }
     if (raw.includes('auth/invalid-credential') || raw.includes('auth/wrong-password')) {
       return 'Email yoki parol noto‘g‘ri.';
-    }
-    if (raw.includes('auth/weak-password')) {
-      return 'Parol kamida 6-8 ta belgidan iborat bo‘lishi kerak.';
     }
     if (raw.includes('auth/too-many-requests')) {
       return 'Juda ko‘p urinish bo‘ldi. Biroz kutib qayta urinib ko‘ring.';
@@ -73,71 +128,13 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
     return raw;
   }
 
-  async function completeFirebaseUserLogin(fbUser: NonNullable<typeof auth.currentUser>, desiredName?: string) {
-    if (!fbUser.email) throw new Error('Email topilmadi.');
-    const idToken = await fbUser.getIdToken(true);
+  async function safeJson(res: Response): Promise<Record<string, any>> {
+    const text = await res.text();
     try {
-      await syncGoogleProfileToFirestore({
-        uid: fbUser.uid,
-        email: fbUser.email,
-        displayName: desiredName || fbUser.displayName,
-        authMethod: 'gmail_code',
-      });
+      return text ? (JSON.parse(text) as Record<string, any>) : {};
     } catch {
-      // Backend sync still authorizes via Firebase ID token even if Firestore rules throttle
+      throw new Error(`Server kutilmagan javob qaytardi (HTTP ${res.status}).`);
     }
-    const syncRes = await fetch('/api/auth/google-sync', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${idToken}`,
-      },
-      body: JSON.stringify({ username: desiredName || fbUser.displayName || undefined }),
-    });
-    const data = await syncRes.json();
-    if (!syncRes.ok) throw new Error(data.error || 'Server bilan sinxronlash xatosi.');
-    onAuthenticated(idToken, data.user);
-    onClose();
-  }
-
-  async function startFirebaseEmailVerificationFallback() {
-    const cleanEmail = email.trim().toLowerCase();
-    const cleanName = username.trim();
-    if (!cleanEmail.includes('@')) {
-      throw new Error('To‘g‘ri Gmail manzilini kiriting.');
-    }
-    if (password.length < 8) {
-      throw new Error('Gmail tasdiqlash yuborish uchun avval parolni (kamida 8 ta belgi) kiriting.');
-    }
-    if (cleanName.length < 2) {
-      throw new Error('O‘yinchi nikini (kamida 2 ta belgi) kiriting.');
-    }
-
-    let fbUser;
-    try {
-      const cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
-      fbUser = cred.user;
-      await updateProfile(fbUser, { displayName: cleanName });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('auth/email-already-in-use')) {
-        const cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
-        fbUser = cred.user;
-        if (fbUser.emailVerified) {
-          await completeFirebaseUserLogin(fbUser, cleanName);
-          return;
-        }
-      } else {
-        throw err;
-      }
-    }
-
-    await sendEmailVerification(fbUser);
-    setGmailMode('verify_link');
-    setErrorMsg(null);
-    setInfoMsg(
-      `${cleanEmail} pochta qutingizga tasdiqlash havolasi yuborildi (Spam papkasini ham tekshiring). Havolani bosib tasdiqlagach, pastdagi tugmani bosing.`,
-    );
   }
 
   async function handleSendGmailCode() {
@@ -150,11 +147,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, purpose: 'register' }),
       });
-      const data = await res.json();
-      if (res.status === 503) {
-        await startFirebaseEmailVerificationFallback();
-        return;
-      }
+      const data = await safeJson(res);
       if (!res.ok) throw new Error(data.error || 'Kod yuborilmadi.');
       setCodeSent(true);
       setEmailTicketToken(data.ticketToken || '');
@@ -171,42 +164,55 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
   async function handleGmailRegister(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
+    setInfoMsg(null);
     setBusy(true);
     try {
-      if (!code.trim() || !codeSent) {
-        // Try SMTP first or seamlessly fall back to Firebase Gmail Verification
-        const sendRes = await fetch('/api/auth/email/send-code', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, purpose: 'register' }),
-        });
-        const sendData = await sendRes.json();
-        if (sendRes.status === 503) {
-          await startFirebaseEmailVerificationFallback();
+      if (capabilities.smtpConfigured) {
+        if (!codeSent || !code.trim()) {
+          const sendRes = await fetch('/api/auth/email/send-code', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, purpose: 'register' }),
+          });
+          const sendData = await safeJson(sendRes);
+          if (!sendRes.ok) throw new Error(sendData.error || 'Kod yuborilmadi.');
+          setCodeSent(true);
+          setEmailTicketToken(sendData.ticketToken || '');
+          setInfoMsg(`6 xonali kod ${email} manziliga yuborildi. Kodni kiritib tasdiqlang.`);
           return;
         }
-        if (!sendRes.ok) throw new Error(sendData.error || 'Kod yuborilmadi.');
-        setCodeSent(true);
-        setEmailTicketToken(sendData.ticketToken || '');
-        setInfoMsg(
-          `6 xonali tasdiqlash kodi ${email} manziliga yuborildi. Kodni kiritib tasdiqlang.`,
-        );
+
+        const res = await fetch('/api/auth/email/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email,
+            code,
+            username,
+            password,
+            enable2fa,
+            ticketToken: emailTicketToken,
+          }),
+        });
+        const data = await safeJson(res);
+        if (!res.ok) throw new Error(data.error || 'Ro‘yxatdan o‘tishda xatolik.');
+        onAuthenticated(data.token, data.user, data.totpSetup?.qrDataUrl, data.totpSetup?.secret);
+        onClose();
         return;
       }
 
-      const res = await fetch('/api/auth/email/register', {
+      // Direct password-secured registration when server SMTP is not configured
+      const res = await fetch('/api/auth/email/direct-register', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email,
-          code,
           username,
           password,
           enable2fa,
-          ticketToken: emailTicketToken,
         }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (!res.ok) throw new Error(data.error || 'Ro‘yxatdan o‘tishda xatolik.');
       onAuthenticated(data.token, data.user, data.totpSetup?.qrDataUrl, data.totpSetup?.secret);
       onClose();
@@ -217,45 +223,10 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
     }
   }
 
-  async function handleCheckEmailLinkVerified() {
-    setErrorMsg(null);
-    setBusy(true);
-    try {
-      const fbUser = auth.currentUser;
-      if (!fbUser) {
-        throw new Error('Sessiya topilmadi. Qayta urinib ko‘ring.');
-      }
-      await fbUser.reload();
-      if (!fbUser.emailVerified) {
-        setErrorMsg('Gmail havolasi hali tasdiqlanmagan. Pochta qutingizdagi havolani bosib, qayta urinib ko‘ring.');
-        return;
-      }
-      await completeFirebaseUserLogin(fbUser, username.trim() || fbUser.displayName || undefined);
-    } catch (err) {
-      setErrorMsg(formatFriendlyError(err, 'Tasdiqlashni tekshirishda xatolik.'));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleResendEmailLink() {
-    setErrorMsg(null);
-    setBusy(true);
-    try {
-      const fbUser = auth.currentUser;
-      if (!fbUser) throw new Error('Sessiya topilmadi.');
-      await sendEmailVerification(fbUser);
-      setInfoMsg('Tasdiqlash havolasi qaytadan yuborildi. Gmail (yoki Spam) bo‘limini tekshiring.');
-    } catch (err) {
-      setErrorMsg(formatFriendlyError(err, 'Havola yuborishda xatolik.'));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function handleGmailLogin(e: React.FormEvent) {
     e.preventDefault();
     setErrorMsg(null);
+    setInfoMsg(null);
     setBusy(true);
     try {
       const res = await fetch('/api/auth/email/login', {
@@ -263,40 +234,29 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password }),
       });
-      const data = await res.json();
-      if (res.ok) {
-        if (data.requires2fa) {
-          setChallengeToken(data.challengeToken);
-          setCode('');
-          setGmailMode('login_2fa');
-          if (data.deliveryMode === 'telegram') {
-            setInfoMsg('2FA tasdiqlash kodi ulangan Telegram botingizga yuborildi!');
-          } else if (data.deliveryMode === 'smtp') {
-            setInfoMsg('2FA: Gmail pochtangizga yuborilgan 6 xonali kodni yoki Authenticator kodini kiriting.');
-          } else {
-            setInfoMsg('2FA: Google Authenticator ilovasidagi 6 xonali kodni kiriting.');
-          }
+      const data = await safeJson(res);
+      if (!res.ok) {
+        if (res.status === 401) {
+          throw new Error('Email yoki parol noto‘g‘ri (yoki ushbu serverda hali ro‘yxatdan o‘tilmagan).');
+        }
+        throw new Error(data.error || 'Kirishda xatolik.');
+      }
+
+      if (data.requires2fa) {
+        setChallengeToken(data.challengeToken);
+        setCode('');
+        setGmailMode('login_2fa');
+        if (data.deliveryMode === 'telegram') {
+          setInfoMsg('2FA tasdiqlash kodi ulangan Telegram botingizga yuborildi!');
+        } else if (data.deliveryMode === 'smtp') {
+          setInfoMsg('2FA: Gmail pochtangizga yuborilgan 6 xonali kodni yoki Authenticator kodini kiriting.');
         } else {
-          onAuthenticated(data.token, data.user);
-          onClose();
+          setInfoMsg('2FA: Google Authenticator ilovasidagi 6 xonali kodni kiriting.');
         }
-        return;
+      } else {
+        onAuthenticated(data.token, data.user);
+        onClose();
       }
-
-      // If not found in ephemeral server store (e.g. serverless restart or registered via Firebase), authenticate via Firebase Email Auth
-      if (res.status === 401) {
-        const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
-        if (!cred.user.emailVerified) {
-          await sendEmailVerification(cred.user);
-          setGmailMode('verify_link');
-          setInfoMsg(`${email} pochtangizga tasdiqlash havolasi yuborildi. Uni bosib keyin kirishni bosing.`);
-          return;
-        }
-        await completeFirebaseUserLogin(cred.user, cred.user.displayName || undefined);
-        return;
-      }
-
-      throw new Error(data.error || 'Kirishda xatolik.');
     } catch (err) {
       setErrorMsg(formatFriendlyError(err, 'Email yoki parol noto‘g‘ri.'));
     } finally {
@@ -314,7 +274,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ challengeToken, code }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (!res.ok) throw new Error(data.error || '2FA tasdiqlanmadi.');
       onAuthenticated(data.token, data.user);
       onClose();
@@ -350,7 +310,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
           Authorization: `Bearer ${idToken}`,
         },
       });
-      const data = await syncRes.json();
+      const data = await safeJson(syncRes);
       if (!syncRes.ok) throw new Error(data.error || 'Server bilan sinxronlash xatosi.');
       onAuthenticated(idToken, data.user);
       onClose();
@@ -363,16 +323,23 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
 
   async function handleTelegramInit() {
     setErrorMsg(null);
+    setInfoMsg(null);
     setBusy(true);
     try {
       const res = await fetch('/api/auth/telegram/init', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username: tgHintName || 'UzGamer' }),
+        body: JSON.stringify({ username: tgHintName || tgHandle || 'UzGamer' }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (!res.ok) throw new Error(data.error || 'Telegram kodi olinmadi.');
-      setTgTicket(data);
+      setTgTicket(data as {
+        code: string;
+        ticketToken?: string;
+        botUsername: string;
+        deepLink: string;
+        botConfigured: boolean;
+      });
     } catch (err) {
       setErrorMsg(formatFriendlyError(err, 'Xatolik yuz berdi.'));
     } finally {
@@ -394,7 +361,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
           telegramHandle: tgHandle || tgHintName,
         }),
       });
-      const data = await res.json();
+      const data = await safeJson(res);
       if (!res.ok) throw new Error(data.error || 'Telegram tasdiqlanmadi.');
       onAuthenticated(data.token, data.user);
       onClose();
@@ -425,7 +392,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                 LenzyLauncher hisobiga kirish
               </h2>
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                AES-256-GCM shifrlash · Telegram Bot & Gmail 2FA
+                AES-256-GCM shifrlash · @{capabilities.botUsername} & Gmail
               </p>
             </div>
           </div>
@@ -444,7 +411,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
           <div className="grid grid-cols-3 gap-1 p-1 rounded-lg glass-subtle border">
             <button
               type="button"
-              onClick={() => { setTab('gmail'); setErrorMsg(null); }}
+              onClick={() => { setTab('gmail'); setErrorMsg(null); setInfoMsg(null); }}
               className={`px-2 sm:px-3 py-2 text-xs font-semibold rounded-md transition-colors truncate ${
                 tab === 'gmail'
                   ? 'bg-white dark:bg-[#1A2029] text-zinc-900 dark:text-zinc-100 shadow-sm'
@@ -455,7 +422,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
             </button>
             <button
               type="button"
-              onClick={() => { setTab('google'); setErrorMsg(null); }}
+              onClick={() => { setTab('google'); setErrorMsg(null); setInfoMsg(null); }}
               className={`px-2 sm:px-3 py-2 text-xs font-semibold rounded-md transition-colors truncate ${
                 tab === 'google'
                   ? 'bg-white dark:bg-[#1A2029] text-zinc-900 dark:text-zinc-100 shadow-sm'
@@ -466,7 +433,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
             </button>
             <button
               type="button"
-              onClick={() => { setTab('telegram'); setErrorMsg(null); }}
+              onClick={() => { setTab('telegram'); setErrorMsg(null); setInfoMsg(null); }}
               className={`px-2 sm:px-3 py-2 text-xs font-semibold rounded-md transition-colors truncate ${
                 tab === 'telegram'
                   ? 'bg-white dark:bg-[#1A2029] text-zinc-900 dark:text-zinc-100 shadow-sm'
@@ -482,19 +449,27 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
               <p>{errorMsg}</p>
               {errorMsg.includes('Authorized domains') && (
                 <div className="flex flex-wrap gap-2 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => { setTab('gmail'); setErrorMsg(null); }}
-                    className="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-semibold"
+                  <a
+                    href="https://console.firebase.google.com/project/hardy-balm-wx6pd/authentication/settings"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-zinc-900 dark:bg-white text-white dark:text-zinc-900 text-xs font-semibold"
                   >
-                    Gmail / Email orqali kirish
-                  </button>
+                    <ExternalLink className="w-3.5 h-3.5" /> Firebase Domains
+                  </a>
                   <button
                     type="button"
                     onClick={() => { setTab('telegram'); setErrorMsg(null); }}
                     className="px-2.5 py-1 rounded-md bg-sky-600 text-white text-xs font-semibold"
                   >
                     Telegram bot orqali kirish
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setTab('gmail'); setErrorMsg(null); }}
+                    className="px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-semibold"
+                  >
+                    Email bilan kirish
                   </button>
                 </div>
               )}
@@ -509,11 +484,11 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
 
           {tab === 'gmail' && (
             <div className="space-y-4">
-              {gmailMode !== 'login_2fa' && gmailMode !== 'verify_link' && (
+              {gmailMode !== 'login_2fa' && (
                 <div className="flex items-center gap-4 text-sm border-b border-zinc-200 dark:border-zinc-800 pb-2">
                   <button
                     type="button"
-                    onClick={() => { setGmailMode('register'); setErrorMsg(null); }}
+                    onClick={() => { setGmailMode('register'); setErrorMsg(null); setInfoMsg(null); }}
                     className={`pb-1 font-medium border-b-2 transition-colors ${
                       gmailMode === 'register'
                         ? 'border-emerald-500 text-emerald-600 dark:text-emerald-400'
@@ -524,7 +499,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                   </button>
                   <button
                     type="button"
-                    onClick={() => { setGmailMode('login'); setErrorMsg(null); }}
+                    onClick={() => { setGmailMode('login'); setErrorMsg(null); setInfoMsg(null); }}
                     className={`pb-1 font-medium border-b-2 transition-colors ${
                       gmailMode === 'login'
                         ? 'border-emerald-500 text-emerald-600 dark:text-emerald-400'
@@ -540,7 +515,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                 <form onSubmit={handleGmailRegister} className="space-y-3.5">
                   <div>
                     <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                      Gmail manzili
+                      Gmail / Email manzili
                     </label>
                     <div className="flex gap-2">
                       <div className="relative flex-1">
@@ -554,19 +529,21 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                           className="w-full pl-9 pr-3 py-2.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0E11] focus:outline-none focus:ring-2 focus:ring-emerald-500"
                         />
                       </div>
-                      <button
-                        type="button"
-                        disabled={busy || !email.includes('@')}
-                        onClick={handleSendGmailCode}
-                        className="px-3.5 py-2.5 text-xs font-semibold rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
-                      >
-                        {codeSent ? 'Qayta yuborish' : 'Kod yuborish'}
-                      </button>
+                      {capabilities.smtpConfigured && (
+                        <button
+                          type="button"
+                          disabled={busy || !email.includes('@')}
+                          onClick={handleSendGmailCode}
+                          className="px-3.5 py-2.5 text-xs font-semibold rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-50 whitespace-nowrap shrink-0"
+                        >
+                          {codeSent ? 'Qayta yuborish' : 'Kod yuborish'}
+                        </button>
+                      )}
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {codeSent && (
+                    {capabilities.smtpConfigured && codeSent && (
                       <div>
                         <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
                           6 xonali Gmail kodi
@@ -582,7 +559,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                         />
                       </div>
                     )}
-                    <div className={codeSent ? '' : 'sm:col-span-2'}>
+                    <div className={capabilities.smtpConfigured && codeSent ? '' : 'sm:col-span-2'}>
                       <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
                         O‘yinchi niki (Username)
                       </label>
@@ -624,54 +601,23 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                       onChange={(e) => setEnable2fa(e.target.checked)}
                       className="rounded border-zinc-400 text-emerald-600 focus:ring-emerald-500"
                     />
-                    <span>Ikki bosqichli autentifikatsiyani (2FA) yoqish — tavsiya etiladi</span>
+                    <span>Authenticator 2FA himoyasini yoqish</span>
                   </label>
+
+                  {!capabilities.smtpConfigured && (
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      SMTP sozlanmagani sababli hisob darhol parol orqali yaratiladi. Keyin «Hisob» bo‘limida Telegram 2FA ulashingiz mumkin.
+                    </p>
+                  )}
 
                   <button
                     type="submit"
                     disabled={busy}
                     className="w-full py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition-colors disabled:opacity-50"
                   >
-                    {busy ? 'Yuborilmoqda...' : 'Tasdiqlash va Ro‘yxatdan o‘tish'}
+                    {busy ? 'Yaratilmoqda...' : 'Ro‘yxatdan o‘tish va Kirish'}
                   </button>
                 </form>
-              )}
-
-              {gmailMode === 'verify_link' && (
-                <div className="space-y-4 py-1">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-emerald-600 dark:text-emerald-400">
-                    <CheckCircle2 className="w-5 h-5" />
-                    <span>Gmail pochta tasdiqlash</span>
-                  </div>
-                  <p className="text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
-                    <strong>{email}</strong> manzilingizga Google/Firebase tasdiqlash xabari yuborildi. Xabar ichidagi havolani bosing va so‘ng quyidagi tugmani bosing:
-                  </p>
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={handleCheckEmailLinkVerified}
-                    className="w-full py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition-colors disabled:opacity-50"
-                  >
-                    {busy ? 'Tekshirilmoqda...' : 'Gmail tasdiqlandi — Hisobga kirish'}
-                  </button>
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={handleResendEmailLink}
-                      className="text-emerald-600 dark:text-emerald-400 hover:underline font-medium"
-                    >
-                      Havolani qayta yuborish
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => { setGmailMode('register'); setErrorMsg(null); setInfoMsg(null); }}
-                      className="text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                    >
-                      Orqaga
-                    </button>
-                  </div>
-                </div>
               )}
 
               {gmailMode === 'login' && (
@@ -757,7 +703,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
           {tab === 'google' && (
             <div className="space-y-4 py-2">
               <p className="text-sm text-zinc-600 dark:text-zinc-300 leading-relaxed">
-                Google hisobingiz orqali bir klikda xavfsiz kiring. Google profilingiz rasmi, o‘yin sozlamalari va hamyoningiz avtomatik ulanadi.
+                Google hisobingiz orqali bir klikda xavfsiz kiring. Google profilingiz rasmi, Admin huquqlari (akbarjonilhomov17@gmail.com) va hamyoningiz avtomatik ulanadi.
               </p>
               <button
                 type="button"
@@ -777,15 +723,30 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
             <div className="space-y-4">
               {!tgTicket ? (
                 <>
+                  <div className="flex items-center justify-between text-xs px-3 py-2 rounded-lg glass-subtle border">
+                    <span className="text-zinc-600 dark:text-zinc-300">
+                      Bot: <strong>@{capabilities.botUsername}</strong>
+                    </span>
+                    <span
+                      className={`font-semibold ${
+                        capabilities.telegramBotConfigured ? 'text-emerald-500' : 'text-amber-500'
+                      }`}
+                    >
+                      {capabilities.telegramBotConfigured ? 'Bot faol (Webhook/API)' : 'Tezkor @username rejimi'}
+                    </span>
+                  </div>
                   <div>
                     <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                      O‘yinchi niki (ixtiyoriy)
+                      Telegram @username yoki o‘yinchi niki
                     </label>
                     <input
                       type="text"
                       value={tgHintName}
-                      onChange={(e) => setTgHintName(e.target.value)}
-                      placeholder="Masalan: AmirbekMC"
+                      onChange={(e) => {
+                        setTgHintName(e.target.value);
+                        setTgHandle(e.target.value);
+                      }}
+                      placeholder="@uzgamer"
                       className="w-full px-3 py-2.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0E11] focus:outline-none focus:ring-2 focus:ring-emerald-500"
                     />
                   </div>
@@ -796,44 +757,70 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                     className="w-full flex items-center justify-center gap-2 py-2.5 px-4 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold transition-colors"
                   >
                     <Send className="w-4 h-4" />
-                    <span>Telegram bot orqali kod olish</span>
+                    <span>
+                      {capabilities.telegramBotConfigured
+                        ? `@${capabilities.botUsername} orqali kirish`
+                        : 'Telegram bilan kirishni davom ettirish'}
+                    </span>
                   </button>
                 </>
               ) : (
                 <div className="space-y-3.5">
-                  <div className="p-3.5 rounded-lg bg-sky-500/10 border border-sky-500/30 space-y-2">
-                    <div className="flex items-center gap-2 text-xs font-semibold text-sky-600 dark:text-sky-400">
-                      <Smartphone className="w-4 h-4" />
-                      <span>@{tgTicket.botUsername} bilan tasdiqlash</span>
+                  <div className="p-3.5 rounded-lg bg-sky-500/10 border border-sky-500/30 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-semibold text-sky-600 dark:text-sky-400">
+                        <Smartphone className="w-4 h-4" />
+                        <span>@{tgTicket.botUsername} bilan tasdiqlash</span>
+                      </div>
+                      {tgTicket.botConfigured && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-500">
+                          <CheckCircle2 className="w-3.5 h-3.5" /> Avto-tekshiruv faol
+                        </span>
+                      )}
                     </div>
-                    <p className="text-xs text-zinc-700 dark:text-zinc-300">
-                      Botga kirib quyidagi buyruqni yuboring:{' '}
-                      <code className="px-1.5 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono font-semibold">
-                        /start LENZY_{tgTicket.code}
-                      </code>
-                    </p>
-                    <a
-                      href={tgTicket.deepLink}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-600 dark:text-sky-400 hover:underline"
-                    >
-                      Telegram botni ochish
-                    </a>
+
+                    {tgTicket.botConfigured ? (
+                      <>
+                        <p className="text-xs text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                          Pastdagi tugmani bosib <strong>@{tgTicket.botUsername}</strong> ga kiring va{' '}
+                          <strong>Start</strong> ni bosing (yoki{' '}
+                          <code className="px-1.5 py-0.5 rounded bg-zinc-200 dark:bg-zinc-800 font-mono font-semibold">
+                            /start LENZY_{tgTicket.code}
+                          </code>{' '}
+                          yuboring). Sayt avtomatik ochiladi!
+                        </p>
+                        <a
+                          href={tgTicket.deepLink}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          <span>Telegram botni ochish (@{tgTicket.botUsername})</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      </>
+                    ) : (
+                      <p className="text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                        Serverda <code>TELEGRAM_BOT_TOKEN</code> ulanmagani uchun @username orqali tezkor kirish yoqildi (Vercel Environment Variables’ga bot tokenini qo‘shsangiz to‘liq bot tasdiqlash ishlaydi).
+                      </p>
+                    )}
                   </div>
 
-                  <div>
-                    <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                      Telegram @username
-                    </label>
-                    <input
-                      type="text"
-                      value={tgHandle}
-                      onChange={(e) => setTgHandle(e.target.value)}
-                      placeholder="@uzgamer"
-                      className="w-full px-3 py-2.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0E11]"
-                    />
-                  </div>
+                  {!tgTicket.botConfigured && (
+                    <div>
+                      <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                        Telegram @username
+                      </label>
+                      <input
+                        type="text"
+                        value={tgHandle}
+                        onChange={(e) => setTgHandle(e.target.value)}
+                        placeholder="@uzgamer"
+                        className="w-full px-3 py-2.5 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-[#0B0E11]"
+                      />
+                    </div>
+                  )}
 
                   <div className="flex gap-2">
                     <button
@@ -849,7 +836,11 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
                       onClick={handleTelegramVerify}
                       className="flex-1 py-2.5 px-4 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold"
                     >
-                      {busy ? 'Tekshirilmoqda...' : 'Botda tasdiqlandi — Kirish'}
+                      {busy
+                        ? 'Tekshirilmoqda...'
+                        : tgTicket.botConfigured
+                          ? 'Botda Start bosdim — Kirish'
+                          : 'Hisobga kirish'}
                     </button>
                   </div>
                 </div>

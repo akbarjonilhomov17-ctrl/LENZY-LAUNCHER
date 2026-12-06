@@ -78,9 +78,13 @@ export function RealLaunchCard({
   const portableExeUrl = cleanRepo
     ? `https://github.com/${cleanRepo}/releases/latest/download/LenzyLauncher-Portable.exe`
     : '';
+  const coreExeUrl = cleanRepo
+    ? `https://github.com/${cleanRepo}/releases/latest/download/LenzyMcCore.exe`
+    : '';
 
   const modsParam = encodeURIComponent(session.installedPackageIds.join(','));
   const winDownloadUrl = `/api/download/app?os=win&version=${encodeURIComponent(session.requestedVersion)}&username=${encodeURIComponent(session.username)}&ram=${session.ramMb}&mods=${modsParam}${session.targetAddress ? `&server=${encodeURIComponent(session.targetAddress)}` : ''}`;
+  const pyDownloadUrl = `/api/download/app?os=py&version=${encodeURIComponent(session.requestedVersion)}&username=${encodeURIComponent(session.username)}&ram=${session.ramMb}&mods=${modsParam}${session.targetAddress ? `&server=${encodeURIComponent(session.targetAddress)}` : ''}`;
   const unixDownloadUrl = `/api/download/app?os=unix&version=${encodeURIComponent(session.requestedVersion)}&username=${encodeURIComponent(session.username)}&ram=${session.ramMb}&mods=${modsParam}${session.targetAddress ? `&server=${encodeURIComponent(session.targetAddress)}` : ''}`;
   const androidBundleUrl = `/api/download/android-bundle?version=${encodeURIComponent(session.requestedVersion)}&mods=${modsParam}`;
 
@@ -250,6 +254,15 @@ export function RealLaunchCard({
                       <span>Portable (.exe)</span>
                     </a>
                     <a
+                      href={coreExeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-sky-500/40 text-sky-300 hover:bg-sky-500/10 text-xs sm:text-sm font-semibold transition-colors"
+                    >
+                      <Terminal className="w-4 h-4" />
+                      <span>LenzyMcCore.exe</span>
+                    </a>
+                    <a
                       href={`https://github.com/${cleanRepo}/actions`}
                       target="_blank"
                       rel="noopener noreferrer"
@@ -269,6 +282,13 @@ export function RealLaunchCard({
                 >
                   <FileDown className="w-4 h-4 text-emerald-400" />
                   <span>Tezkor Windows Skript (.bat)</span>
+                </a>
+                <a
+                  href={pyDownloadUrl}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-sky-500/40 text-sky-600 dark:text-sky-400 text-xs sm:text-sm font-semibold hover:bg-sky-500/10 transition-colors"
+                >
+                  <Terminal className="w-4 h-4" />
+                  <span>Python Launcher (.py)</span>
                 </a>
                 <a
                   href={unixDownloadUrl}

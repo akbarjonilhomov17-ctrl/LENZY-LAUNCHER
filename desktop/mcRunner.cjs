@@ -151,6 +151,109 @@ async function runPool(tasks, concurrency, onStep) {
   await Promise.all(workers);
 }
 
+function findLenzyMcCoreBinary() {
+  const exe = process.platform === 'win32' ? 'LenzyMcCore.exe' : 'LenzyMcCore';
+  const candidates = [
+    path.join(__dirname, 'app', exe),
+    path.join(process.resourcesPath || __dirname, 'app', exe),
+    path.join(process.resourcesPath || __dirname, exe),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return null;
+}
+
+function tryLaunchWithMinecraftLauncherLib(opts, mcDir, onProgress) {
+  return new Promise((resolve) => {
+    const coreBin = findLenzyMcCoreBinary();
+    if (!coreBin) {
+      resolve(null);
+      return;
+    }
+
+    const modsPath = path.join(mcDir, 'mods_manifest.json');
+    try {
+      const modsList = (Array.isArray(opts.mods) ? opts.mods : [])
+        .filter((m) => m && m.url && m.filename)
+        .map((m) => ({
+          url: m.url,
+          filename: m.filename,
+          folder: m.targetFolder || 'mods',
+        }));
+      fs.writeFileSync(modsPath, JSON.stringify(modsList), 'utf8');
+    } catch {
+      // ignore optional mods manifest failure
+    }
+
+    const args = [
+      '--version',
+      String(opts.versionId || '1.21.11-Fabric'),
+      '--username',
+      String(opts.username || 'LenzyPlayer'),
+      '--ram',
+      String(Math.min(16384, Math.max(1024, Number(opts.ramMb || 4096)))),
+      '--mc-dir',
+      mcDir,
+      '--mods-json',
+      modsPath,
+      '--json-progress',
+    ];
+    if (opts.serverAddress) {
+      args.push('--server', String(opts.serverAddress));
+    }
+
+    const child = spawn(coreBin, args, {
+      cwd: mcDir,
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    let doneResult = null;
+    let buf = '';
+
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      const lines = buf.split(/\r?\n/);
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) continue;
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (typeof parsed.percent === 'number' && parsed.stage) {
+            onProgress({
+              percent: parsed.percent,
+              stage: parsed.stage,
+              detail: parsed.detail || '',
+            });
+          }
+          if (parsed.done) {
+            doneResult = {
+              ok: true,
+              pid: parsed.pid,
+              mcVersion: parsed.mcVersion,
+              loader: parsed.loader,
+              mcDir: parsed.mcDir || mcDir,
+            };
+          }
+        } catch {
+          // ignore partial JSON line
+        }
+      }
+    });
+
+    child.on('error', () => resolve(null));
+    child.on('close', (code) => {
+      if (code === 0 && doneResult) {
+        resolve(doneResult);
+      } else {
+        resolve(null);
+      }
+    });
+  });
+}
+
 async function launchRealMinecraft(opts, onProgress) {
   const versionId = String(opts.versionId || '1.21.11-Fabric');
   const username = String(opts.username || 'LenzyPlayer').replace(/[^a-zA-Z0-9_]/g, '').slice(0, 16) || 'LenzyPlayer';
@@ -159,6 +262,13 @@ async function launchRealMinecraft(opts, onProgress) {
   const mods = Array.isArray(opts.mods) ? opts.mods : [];
 
   const mcDir = getMcDir();
+  fs.mkdirSync(mcDir, { recursive: true });
+
+  const coreLaunch = await tryLaunchWithMinecraftLauncherLib(opts, mcDir, onProgress);
+  if (coreLaunch) {
+    return coreLaunch;
+  }
+
   const versDir = path.join(mcDir, 'versions');
   const libsDir = path.join(mcDir, 'libraries');
   const assetsDir = path.join(mcDir, 'assets');

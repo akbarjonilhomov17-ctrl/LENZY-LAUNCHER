@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Check, Megaphone, Receipt, ShieldAlert, ShieldCheck, X } from 'lucide-react';
+import { Bot, Check, Megaphone, Receipt, ShieldAlert, ShieldCheck, X } from 'lucide-react';
 import type { AuditLogEntry, LauncherUser, UserRank, WalletTransaction } from '../types';
 import { GlassSelect } from './GlassSelect';
 
@@ -34,6 +34,12 @@ export function AdminSection({ user, token }: AdminSectionProps) {
   const [rejectNote, setRejectNote] = useState('');
   const [feedback, setFeedback] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [botStatus, setBotStatus] = useState<{
+    configured: boolean;
+    botUsername: string;
+    webhookUrl: string;
+  } | null>(null);
+  const [webhookBusy, setWebhookBusy] = useState(false);
 
   const isAuthorizedAdmin =
     Boolean(user?.emailVerified) &&
@@ -42,9 +48,10 @@ export function AdminSection({ user, token }: AdminSectionProps) {
 
   async function loadAdminData() {
     if (!token || !isAuthorizedAdmin) return;
-    const res = await fetch('/api/admin/overview', {
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    const [res, tgRes] = await Promise.all([
+      fetch('/api/admin/overview', { headers: { Authorization: `Bearer ${token}` } }),
+      fetch('/api/admin/telegram/status', { headers: { Authorization: `Bearer ${token}` } }),
+    ]);
     const data = await res.json();
     if (res.ok) {
       setStats(data.stats);
@@ -54,11 +61,42 @@ export function AdminSection({ user, token }: AdminSectionProps) {
     } else {
       setError(data.error || 'Admin ma’lumotlarini olishda ruxsat rad etildi.');
     }
+    if (tgRes.ok) {
+      setBotStatus(await tgRes.json());
+    }
   }
 
   useEffect(() => {
     void loadAdminData();
   }, [token, isAuthorizedAdmin]);
+
+  async function handleSetupWebhook() {
+    if (!token) return;
+    setWebhookBusy(true);
+    setFeedback(null);
+    setError(null);
+    try {
+      const res = await fetch('/api/admin/telegram/setup-webhook', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ baseUrl: window.location.origin }),
+      });
+      const data = await res.json();
+      if (data.webhookActive) {
+        setFeedback(`Telegram webhook ulandi: ${data.webhookUrl}`);
+      } else {
+        setFeedback('Local/Preview rejimda polling faol (Vercel HTTPS domenda webhook avtomatik ulanadi).');
+      }
+      await loadAdminData();
+    } catch {
+      setError('Webhookni ulashda xatolik.');
+    } finally {
+      setWebhookBusy(false);
+    }
+  }
 
   if (!isAuthorizedAdmin) {
     return (
@@ -219,6 +257,37 @@ export function AdminSection({ user, token }: AdminSectionProps) {
               {stats.totalRevenueUzs.toLocaleString('uz-UZ')}
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Telegram Bot Integration Status */}
+      {botStatus && (
+        <div className="rounded-2xl border glass-panel p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <Bot className="w-5 h-5 text-sky-400 shrink-0 mt-0.5" />
+            <div>
+              <h3 className="text-sm font-bold text-zinc-900 dark:text-zinc-100">
+                Telegram Bot (@{botStatus.botUsername})
+              </h3>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                {botStatus.configured
+                  ? botStatus.webhookUrl
+                    ? `Webhook faol: ${botStatus.webhookUrl}`
+                    : 'Token ulangan · Webhookni faollashtirish uchun tugmani bosing'
+                  : 'Server muhitida TELEGRAM_BOT_TOKEN kiritilmagan (Vercel Env Vars ga qo‘shing)'}
+              </p>
+            </div>
+          </div>
+          {botStatus.configured && (
+            <button
+              type="button"
+              disabled={webhookBusy}
+              onClick={handleSetupWebhook}
+              className="px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors disabled:opacity-50 shrink-0"
+            >
+              {webhookBusy ? 'Ulanmoqda...' : 'Webhookni shu domenga ulash'}
+            </button>
+          )}
         </div>
       )}
 

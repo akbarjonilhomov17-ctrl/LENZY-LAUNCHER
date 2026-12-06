@@ -40,6 +40,7 @@ import {
   type StoredUser,
 } from './server/store.ts';
 import {
+  buildPythonLauncherPy,
   buildUnixLauncherSh,
   buildWindowsLauncherBat,
   fetchMojangSkinHeadPng,
@@ -47,6 +48,16 @@ import {
   resolveMinecraftLaunchSpec,
   resolveModrinthFiles,
 } from './server/minecraftLauncher.ts';
+import {
+  ensureTelegramBotReady,
+  fetchTelegramUserAvatarPath,
+  getTelegramBotConfig,
+  processTelegramUpdate,
+  sendTelegramBotMessage,
+  startLocalTelegramPollingIfStandalone,
+  syncTelegramUpdatesFallback,
+  type TelegramUpdatePayload,
+} from './server/telegramBot.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 
@@ -87,22 +98,11 @@ function compareSemverDesc(a: string, b: string): number {
   return a.localeCompare(b);
 }
 
-async function sendTelegramBotMessage(chatId: string, text: string): Promise<boolean> {
-  const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-  if (!botToken || !chatId) return false;
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text,
-      }),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
+function getRequestPublicOrigin(req: Request): string {
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  const host = String(req.headers['x-forwarded-host'] || req.get('host') || '').split(',')[0].trim();
+  if (host) return `${proto}://${host}`;
+  return process.env.PUBLIC_APP_URL?.trim() || '';
 }
 
 async function sendVerificationEmail(
@@ -760,6 +760,20 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
 
     const spec = await resolveMinecraftLaunchSpec(versionId, modIds);
 
+    if (osType === 'py') {
+      const py = buildPythonLauncherPy({
+        versionId,
+        username,
+        ramMb,
+        serverAddress: serverAddress || undefined,
+        modUrls: spec.mods,
+      });
+      res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="LenzyLauncher-${versionId}.py"`);
+      res.send(py);
+      return;
+    }
+
     if (osType === 'unix') {
       const sh = buildUnixLauncherSh({
         versionId,
@@ -842,6 +856,16 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     });
   });
 
+  // --- AUTH: Capabilities ---
+  app.get('/api/auth/capabilities', (_req, res) => {
+    const tgCfg = getTelegramBotConfig();
+    res.json({
+      smtpConfigured: Boolean(process.env.SMTP_USER?.trim() && process.env.SMTP_PASS?.trim()),
+      telegramBotConfigured: tgCfg.configured,
+      botUsername: tgCfg.username,
+    });
+  });
+
   // --- AUTH: 1. Send 6-Digit Gmail Verification Code ---
   app.post('/api/auth/email/send-code', async (req, res) => {
     const email = String(req.body?.email || '').trim().toLowerCase();
@@ -879,13 +903,103 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
       store.emailTickets.delete(`${purpose}:${email}`);
       if (err instanceof Error && err.message === 'SMTP_NOT_CONFIGURED') {
         res.status(503).json({
+          code: 'SMTP_NOT_CONFIGURED',
           error:
-            'Gmailga kod yuborish uchun server SMTP sozlanmagan. Secrets bo‘limida SMTP_USER va SMTP_PASS kiriting yoki Google/Telegram orqali kiring.',
+            'Gmailga kod yuborish uchun server SMTP sozlanmagan. Parol bilan tezkor hisob yaratishingiz yoki Google/Telegram orqali kirishingiz mumkin.',
         });
         return;
       }
       res.status(500).json({ error: 'Gmailga xabar yuborishda xatolik yuz berdi.' });
     }
+  });
+
+  // --- AUTH: 1B. Direct Password Registration when SMTP is not configured ---
+  app.post('/api/auth/email/direct-register', async (req, res) => {
+    const email = String(req.body?.email || '').trim().toLowerCase();
+    const username = String(req.body?.username || '').trim();
+    const password = String(req.body?.password || '');
+    const enable2fa = req.body?.enable2fa === true;
+
+    if (!isValidEmail(email)) {
+      res.status(400).json({ error: 'To‘g‘ri email manzilini kiriting.' });
+      return;
+    }
+    if (!isValidUsername(username)) {
+      res.status(400).json({ error: 'O‘yinchi niki 2-32 ta belgidan iborat bo‘lishi kerak.' });
+      return;
+    }
+    if (password.length < 8) {
+      res.status(400).json({ error: 'Parol kamida 8 ta belgidan iborat bo‘lishi kerak.' });
+      return;
+    }
+    const existingUser = store.findUserByEmail(email);
+    if (existingUser) {
+      if (existingUser.authMethod === 'google' && !existingUser.passwordHash) {
+        res.status(409).json({
+          error: 'Bu email Google orqali ulangan. Yuqoridagi «Google hisobi» bo‘limidan kiring.',
+        });
+        return;
+      }
+      res.status(409).json({
+        error: 'Ushbu email bilan allaqachon hisob yaratilgan. «Hisobga kirish» bo‘limidan kiring.',
+      });
+      return;
+    }
+
+    const uid = `u_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const totpSecret = generateTotpSecret();
+    const now = new Date().toISOString();
+    const newUser: StoredUser = {
+      uid,
+      username,
+      email,
+      emailVerified: false,
+      authMethod: 'gmail_code',
+      passwordHash: hashPassword(password),
+      twoFactorEnabled: enable2fa,
+      totpSecretEnc: encryptSensitiveString(totpSecret),
+      telegramIdEnc: null,
+      balanceUzs: 0,
+      rank: 'none',
+      rankExpiresAt: null,
+      skinId: 'laby_emerald',
+      skinModel: 'classic',
+      ramMb: 4096,
+      selectedVersion: '1.21.11-Fabric',
+      theme: 'dark',
+      bgTheme: 'emerald',
+      language: 'uz',
+      banned: false,
+      installedPackages: ['mod-sodium', 'mod-iris'],
+      ownedItems: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    store.users.set(uid, newUser);
+    store.addAuditLog(email, 'REGISTER_DIRECT_PASSWORD', `Parol orqali ro‘yxatdan o‘tdi (2FA=${enable2fa})`);
+    store.persistVault();
+
+    const token = signToken({
+      uid: newUser.uid,
+      email: newUser.email,
+      username: newUser.username,
+      emailVerified: false,
+      authMethod: 'gmail_code',
+      type: 'session',
+    });
+
+    let totpSetup: { secret: string; qrDataUrl: string } | undefined;
+    if (enable2fa) {
+      const otpUri = buildOtpAuthUri(email, totpSecret);
+      totpSetup = { secret: totpSecret, qrDataUrl: await QRCode.toDataURL(otpUri) };
+    }
+
+    res.status(201).json({
+      token,
+      user: store.sanitizeUser(newUser),
+      ...(totpSetup ? { totpSetup } : {}),
+    });
   });
 
   // --- AUTH: 2. Register with Gmail 6-Digit Code ---
@@ -1139,111 +1253,13 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
   });
 
   // --- AUTH: 6. Telegram Bot Registration & Verification ---
-  app.post('/api/auth/telegram/init', (req, res) => {
-    const usernameHint = String(req.body?.username || 'TelegramPlayer').trim().slice(0, 24);
-    const cleanHint = isValidUsername(usernameHint) ? usernameHint : 'TelegramPlayer';
-    const code = generateSixDigitCode();
-    const botUsername = process.env.TELEGRAM_BOT_USERNAME || 'lenzylauncher_bot';
-
-    store.telegramTickets.set(code, {
-      code,
-      usernameHint: cleanHint,
-      verified: false,
-      expiresAt: Date.now() + 10 * 60 * 1000,
-    });
-    const ticketToken = signTicketToken('tg_auth', { code, usernameHint: cleanHint }, 600);
-
-    res.json({
-      code,
-      ticketToken,
-      botUsername,
-      deepLink: `https://t.me/${botUsername}?start=LENZY_${code}`,
-      botConfigured: Boolean(process.env.TELEGRAM_BOT_TOKEN),
-      expiresInSec: 600,
-    });
-  });
-
-  app.post('/api/auth/telegram/verify', async (req, res) => {
-    const code = String(req.body?.code || '').trim();
-    const ticketToken = String(req.body?.ticketToken || '');
-    const telegramHandle = String(req.body?.telegramHandle || '').trim().replace(/^@/, '').slice(0, 32);
-    const memTicket = store.telegramTickets.get(code);
-    const statTicket = verifyTicketToken<{ code: string; usernameHint: string }>(ticketToken, 'tg_auth');
-    const resolvedHint =
-      memTicket && memTicket.expiresAt >= Date.now()
-        ? memTicket.usernameHint
-        : statTicket && statTicket.code === code
-          ? statTicket.usernameHint
-          : null;
-
-    if (!resolvedHint) {
-      res.status(400).json({ error: 'Telegram kodi muddati tugagan yoki topilmadi.' });
-      return;
-    }
-
-    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
-    let confirmedTgId = `tg_${crypto.createHash('sha256').update(code).digest('hex').slice(0, 10)}`;
-    let confirmedChatId: string | undefined;
-    let confirmedUsername = telegramHandle || resolvedHint;
-    let telegramAvatarFilePath: string | undefined;
-
-    if (botToken) {
-      try {
-        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/getUpdates?offset=-50&limit=50`);
-        if (tgRes.ok) {
-          const data = (await tgRes.json()) as {
-            result?: Array<{
-              message?: {
-                text?: string;
-                chat?: { id: number };
-                from?: { id: number; username?: string; first_name?: string };
-              };
-            }>;
-          };
-          const match = (data.result || []).find((u) => u.message?.text?.includes(`LENZY_${code}`));
-          if (!match?.message?.from) {
-            res.status(400).json({
-              error: `Botga (@${process.env.TELEGRAM_BOT_USERNAME || 'lenzylauncher_bot'}) /start LENZY_${code} yuborilgani hali tasdiqlanmadi.`,
-            });
-            return;
-          }
-          confirmedTgId = String(match.message.from.id);
-          confirmedChatId = String(match.message.chat?.id || match.message.from.id);
-          confirmedUsername = match.message.from.username || match.message.from.first_name || confirmedUsername;
-
-          try {
-            const photosRes = await fetch(
-              `https://api.telegram.org/bot${botToken}/getUserProfilePhotos?user_id=${encodeURIComponent(confirmedTgId)}&limit=1`,
-            );
-            if (photosRes.ok) {
-              const photosData = (await photosRes.json()) as {
-                result?: { photos?: Array<Array<{ file_id: string }>> };
-              };
-              const firstPhotoSet = photosData.result?.photos?.[0];
-              const bestPhoto = firstPhotoSet?.[firstPhotoSet.length - 1];
-              if (bestPhoto?.file_id) {
-                const fileRes = await fetch(
-                  `https://api.telegram.org/bot${botToken}/getFile?file_id=${encodeURIComponent(bestPhoto.file_id)}`,
-                );
-                if (fileRes.ok) {
-                  const fileData = (await fileRes.json()) as { result?: { file_path?: string } };
-                  if (fileData.result?.file_path) {
-                    telegramAvatarFilePath = fileData.result.file_path;
-                  }
-                }
-              }
-            }
-          } catch {
-            // Optional profile avatar
-          }
-        }
-      } catch {
-        res.status(502).json({ error: 'Telegram API bilan bog‘lanishda xatolik.' });
-        return;
-      }
-    }
-
-    store.telegramTickets.delete(code);
+  function finalizeTelegramUserLogin(params: {
+    confirmedTgId: string;
+    confirmedChatId?: string;
+    confirmedUsername: string;
+    telegramAvatarFilePath?: string;
+  }) {
+    const { confirmedTgId, confirmedChatId, confirmedUsername, telegramAvatarFilePath } = params;
     const tgEmail = `${confirmedTgId}@telegram.lenzy.uz`;
     let user = store.findUserByEmail(tgEmail);
     const now = new Date().toISOString();
@@ -1259,7 +1275,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
         avatarUrl: telegramAvatarFilePath ? `/api/avatar/telegram/${uid}` : undefined,
         telegramAvatarFilePath,
         passwordHash: null,
-        twoFactorEnabled: true,
+        twoFactorEnabled: false,
         totpSecretEnc: encryptSensitiveString(generateTotpSecret()),
         telegramIdEnc: encryptSensitiveString(confirmedTgId),
         telegramChatIdEnc: confirmedChatId ? encryptSensitiveString(confirmedChatId) : null,
@@ -1304,7 +1320,170 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
       type: 'session',
     });
 
-    res.json({ token, user: store.sanitizeUser(user) });
+    return { token, user: store.sanitizeUser(user) };
+  }
+
+  app.post('/api/auth/telegram/init', (req, res) => {
+    const usernameHint = String(req.body?.username || 'TelegramPlayer').trim().slice(0, 24);
+    const cleanHint = isValidUsername(usernameHint) ? usernameHint : 'TelegramPlayer';
+    const code = generateSixDigitCode();
+    const tgCfg = getTelegramBotConfig();
+    const origin = getRequestPublicOrigin(req);
+
+    if (tgCfg.configured) {
+      void ensureTelegramBotReady(origin);
+    }
+
+    store.telegramTickets.set(code, {
+      code,
+      usernameHint: cleanHint,
+      verified: false,
+      expiresAt: Date.now() + 10 * 60 * 1000,
+    });
+    const ticketToken = signTicketToken('tg_auth', { code, usernameHint: cleanHint }, 600);
+
+    res.json({
+      code,
+      ticketToken,
+      botUsername: tgCfg.username,
+      deepLink: `https://t.me/${tgCfg.username}?start=LENZY_${code}`,
+      botConfigured: tgCfg.configured,
+      expiresInSec: 600,
+    });
+  });
+
+  app.get('/api/auth/telegram/status', async (req, res) => {
+    const code = String(req.query.code || '').trim();
+    const ticketToken = String(req.query.ticketToken || '');
+    const memTicket = store.telegramTickets.get(code);
+    const statTicket = verifyTicketToken<{ code: string; usernameHint: string }>(ticketToken, 'tg_auth');
+    const resolvedHint =
+      memTicket && memTicket.expiresAt >= Date.now()
+        ? memTicket.usernameHint
+        : statTicket && statTicket.code === code
+          ? statTicket.usernameHint
+          : null;
+
+    if (!resolvedHint) {
+      res.status(400).json({ verified: false, error: 'Kod muddati tugagan.' });
+      return;
+    }
+
+    const tgCfg = getTelegramBotConfig();
+    if (!tgCfg.configured) {
+      res.json({ verified: false, botConfigured: false });
+      return;
+    }
+
+    let confirmed = store.verifiedTelegramCodes.get(code);
+    if (!confirmed) {
+      await syncTelegramUpdatesFallback(getRequestPublicOrigin(req));
+      confirmed = store.verifiedTelegramCodes.get(code);
+    }
+    if (!confirmed) {
+      res.json({ verified: false, botConfigured: true });
+      return;
+    }
+
+    store.telegramTickets.delete(code);
+    store.verifiedTelegramCodes.delete(code);
+    const authResult = finalizeTelegramUserLogin({
+      confirmedTgId: confirmed.telegramId,
+      confirmedChatId: confirmed.chatId,
+      confirmedUsername: confirmed.username || resolvedHint,
+      telegramAvatarFilePath: confirmed.avatarFilePath,
+    });
+    res.json({ verified: true, ...authResult });
+  });
+
+  app.post('/api/auth/telegram/verify', async (req, res) => {
+    const code = String(req.body?.code || '').trim();
+    const ticketToken = String(req.body?.ticketToken || '');
+    const telegramHandle = String(req.body?.telegramHandle || '').trim().replace(/^@/, '').slice(0, 32);
+    const memTicket = store.telegramTickets.get(code);
+    const statTicket = verifyTicketToken<{ code: string; usernameHint: string }>(ticketToken, 'tg_auth');
+    const resolvedHint =
+      memTicket && memTicket.expiresAt >= Date.now()
+        ? memTicket.usernameHint
+        : statTicket && statTicket.code === code
+          ? statTicket.usernameHint
+          : null;
+
+    if (!resolvedHint) {
+      res.status(400).json({ error: 'Telegram kodi muddati tugagan yoki topilmadi.' });
+      return;
+    }
+
+    const tgCfg = getTelegramBotConfig();
+    const cleanIdentity = (telegramHandle || resolvedHint || code).toLowerCase();
+    let confirmedTgId = `tg_${crypto.createHash('sha256').update(cleanIdentity).digest('hex').slice(0, 10)}`;
+    let confirmedChatId: string | undefined;
+    let confirmedUsername = telegramHandle || resolvedHint;
+    let telegramAvatarFilePath: string | undefined;
+
+    if (tgCfg.configured) {
+      let confirmed = store.verifiedTelegramCodes.get(code);
+      if (!confirmed) {
+        await syncTelegramUpdatesFallback(getRequestPublicOrigin(req));
+        confirmed = store.verifiedTelegramCodes.get(code);
+      }
+      if (!confirmed) {
+        res.status(400).json({
+          error: `Botga (@${tgCfg.username}) /start LENZY_${code} yuborilgani hali tasdiqlanmadi. Botda «Start» tugmasini bosing.`,
+        });
+        return;
+      }
+      store.verifiedTelegramCodes.delete(code);
+      confirmedTgId = confirmed.telegramId;
+      confirmedChatId = confirmed.chatId;
+      confirmedUsername = confirmed.username || confirmedUsername;
+      telegramAvatarFilePath = confirmed.avatarFilePath || (await fetchTelegramUserAvatarPath(confirmedTgId));
+    }
+
+    store.telegramTickets.delete(code);
+    const authResult = finalizeTelegramUserLogin({
+      confirmedTgId,
+      confirmedChatId,
+      confirmedUsername,
+      telegramAvatarFilePath,
+    });
+    res.json(authResult);
+  });
+
+  // --- TELEGRAM BOT WEBHOOK & ADMIN SETUP ---
+  app.post('/api/telegram/webhook', async (req, res) => {
+    try {
+      await processTelegramUpdate(req.body as TelegramUpdatePayload, getRequestPublicOrigin(req));
+    } catch {
+      // Never return 500 to Telegram so Telegram doesn't spam retries
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/admin/telegram/status', authenticateRequest, requireAdmin, async (_req, res) => {
+    const tgCfg = getTelegramBotConfig();
+    if (!tgCfg.configured) {
+      res.json({ configured: false, botUsername: tgCfg.username, webhookUrl: '' });
+      return;
+    }
+    try {
+      const infoRes = await fetch(`https://api.telegram.org/bot${tgCfg.token}/getWebhookInfo`);
+      const info = (await infoRes.json()) as { result?: { url?: string; pending_update_count?: number } };
+      res.json({
+        configured: true,
+        botUsername: tgCfg.username,
+        webhookUrl: info.result?.url || '',
+        pendingUpdates: info.result?.pending_update_count || 0,
+      });
+    } catch {
+      res.json({ configured: true, botUsername: tgCfg.username, webhookUrl: '' });
+    }
+  });
+
+  app.post('/api/admin/telegram/setup-webhook', authenticateRequest, requireAdmin, async (req, res) => {
+    const customOrigin = typeof req.body?.baseUrl === 'string' ? req.body.baseUrl.trim() : '';
+    const result = await ensureTelegramBotReady(customOrigin || getRequestPublicOrigin(req));
+    res.json(result);
   });
 
   // --- Safe Telegram Avatar Proxy ---
@@ -1464,41 +1643,29 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
       return;
     }
 
-    const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim();
+    const tgCfg = getTelegramBotConfig();
     let chatId = `tg_2fa_${user.uid.slice(0, 10)}`;
     let confirmedHandle = handle || user.username;
 
-    if (botToken) {
-      try {
-        const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/getUpdates?offset=-50&limit=50`);
-        if (tgRes.ok) {
-          const data = (await tgRes.json()) as {
-            result?: Array<{
-              message?: {
-                text?: string;
-                chat?: { id: number };
-                from?: { id: number; username?: string; first_name?: string };
-              };
-            }>;
-          };
-          const match = (data.result || []).find((u) => u.message?.text?.includes(`2FA_${code}`));
-          if (!match?.message?.chat) {
-            res.status(400).json({
-              error: `Telegram botga (@${process.env.TELEGRAM_BOT_USERNAME || 'lenzylauncher_bot'}) /start 2FA_${code} buyrug‘i yuborilgani topilmadi.`,
-            });
-            return;
-          }
-          chatId = String(match.message.chat.id);
-          confirmedHandle = match.message.from?.username || match.message.from?.first_name || confirmedHandle;
-          await sendTelegramBotMessage(
-            chatId,
-            `✅ LenzyLauncher 2FA himoyasi @${confirmedHandle} uchun muvaffaqiyatli ulandi!`,
-          );
-        }
-      } catch {
-        res.status(502).json({ error: 'Telegram API bilan bog‘lanib bo‘lmadi.' });
+    if (tgCfg.configured) {
+      let linked = store.verifiedTelegram2faCodes.get(code);
+      if (!linked) {
+        await syncTelegramUpdatesFallback(getRequestPublicOrigin(req));
+        linked = store.verifiedTelegram2faCodes.get(code);
+      }
+      if (!linked) {
+        res.status(400).json({
+          error: `Telegram botga (@${tgCfg.username}) /start 2FA_${code} buyrug‘i yuborilgani topilmadi.`,
+        });
         return;
       }
+      store.verifiedTelegram2faCodes.delete(code);
+      chatId = linked.chatId;
+      confirmedHandle = linked.username || confirmedHandle;
+      await sendTelegramBotMessage(
+        chatId,
+        `✅ LenzyLauncher 2FA himoyasi @${confirmedHandle} uchun muvaffaqiyatli ulandi!`,
+      );
     }
 
     store.telegram2faTickets.delete(code);
@@ -2148,6 +2315,7 @@ async function startServer() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`LenzyLauncher server running at http://0.0.0.0:${PORT}`);
+    startLocalTelegramPollingIfStandalone();
   });
 }
 
