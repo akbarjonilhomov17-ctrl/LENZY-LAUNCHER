@@ -184,7 +184,7 @@ export function FriendsSection({
     await loadAll();
   }
 
-  const DEFAULT_AVATAR = '/assets/aistudio/image_fe591005.png';
+  const DEFAULT_AVATAR = '/assets/aistudio/l__1__297b10ca.png';
 
   return (
     <div className="space-y-6">

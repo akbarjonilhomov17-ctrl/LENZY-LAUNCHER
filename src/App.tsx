@@ -630,7 +630,7 @@ export default function App() {
     navItems.push({ id: 'admin', label: t.nav.admin, icon: Shield });
   }
 
-  const DEFAULT_AVATAR = '/assets/aistudio/image_fe591005.png';
+  const DEFAULT_AVATAR = '/assets/aistudio/l__1__297b10ca.png';
   const avatarSrc = user?.avatarUrl || DEFAULT_AVATAR;
 
   return (
@@ -653,7 +653,7 @@ export default function App() {
       <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 z-20 border-r glass-panel">
         <div className="px-5 py-4 border-b border-zinc-200/70 dark:border-white/10 flex items-center gap-3">
           <img
-            src="/assets/aistudio/image_fe591005.png"
+            src="/assets/aistudio/l__1__297b10ca.png"
             alt="LenzyLauncher LZ"
             className="w-9 h-9 rounded-xl object-cover border border-emerald-500/40 shrink-0"
           />
@@ -735,7 +735,7 @@ export default function App() {
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2.5">
                 <img
-                  src="/assets/aistudio/image_fe591005.png"
+                  src="/assets/aistudio/l__1__297b10ca.png"
                   alt="LZ"
                   className="w-8 h-8 rounded-lg object-cover"
                 />

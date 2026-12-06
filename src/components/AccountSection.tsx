@@ -33,7 +33,7 @@ interface AccountSectionProps {
   onLogout: () => void;
 }
 
-const DEFAULT_AVATAR = '/assets/aistudio/image_fe591005.png';
+const DEFAULT_AVATAR = '/assets/aistudio/l__1__297b10ca.png';
 
 export function AccountSection({
   user,

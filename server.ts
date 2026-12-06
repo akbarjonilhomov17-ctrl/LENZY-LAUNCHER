@@ -436,7 +436,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     }
     const buf = await fetchMojangSkinHeadPng(name);
     if (!buf) {
-      res.redirect('/assets/aistudio/image_fe591005.png');
+      res.redirect('/assets/aistudio/l__1__297b10ca.png');
       return;
     }
     res.setHeader('Content-Type', 'image/png');
@@ -1494,13 +1494,13 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
     const filePath = user?.telegramAvatarFilePath;
 
     if (!botToken || !filePath || !/^[a-zA-Z0-9_./-]+\.(jpg|jpeg|png|webp)$/i.test(filePath)) {
-      res.redirect('/assets/aistudio/image_fe591005.png');
+      res.redirect('/assets/aistudio/l__1__297b10ca.png');
       return;
     }
     try {
       const upstream = await fetch(`https://api.telegram.org/file/bot${botToken}/${filePath}`);
       if (!upstream.ok) {
-        res.redirect('/assets/aistudio/image_fe591005.png');
+        res.redirect('/assets/aistudio/l__1__297b10ca.png');
         return;
       }
       const buf = Buffer.from(await upstream.arrayBuffer());
@@ -1508,7 +1508,7 @@ export async function createExpressApp(options?: { mountFrontend?: boolean }) {
       res.setHeader('Cache-Control', 'public, max-age=3600');
       res.send(buf);
     } catch {
-      res.redirect('/assets/aistudio/image_fe591005.png');
+      res.redirect('/assets/aistudio/l__1__297b10ca.png');
     }
   });
 

@@ -383,7 +383,7 @@ export function AuthModal({ open, onClose, onAuthenticated }: AuthModalProps) {
         <div className="flex items-center justify-between px-6 py-4 border-b border-zinc-200/70 dark:border-white/10">
           <div className="flex items-center gap-3">
             <img
-              src="/assets/aistudio/image_fe591005.png"
+              src="/assets/aistudio/l__1__297b10ca.png"
               alt="LenzyLauncher LZ"
               className="w-10 h-10 rounded-xl object-cover border border-emerald-500/30 shrink-0"
             />

@@ -1,4 +1,4 @@
-import { CARD_PAYMENT_DETAILS, store } from './store.js';
+import { CARD_PAYMENT_DETAILS, store } from './store.ts';
 
 export interface TelegramUpdatePayload {
   update_id?: number;

@@ -1,0 +1,22 @@
+{
+  "name": "LenzyLauncher — O‘zbekcha Minecraft Launcher",
+  "short_name": "LenzyLauncher",
+  "description": "O'zbekcha Minecraft launcher — tezkor o'yin fayllari, modlar, mod papkalar, shedrlar, maplar, LAN sinxronizatsiya, hamyon va 2FA himoyasi.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0E11",
+  "theme_color": "#10b981",
+  "icons": [
+    {
+      "src": "/apple-touch-icon.png",
+      "sizes": "180x180",
+      "type": "image/png"
+    },
+    {
+      "src": "/assets/aistudio/l__1__297b10ca.png",
+      "sizes": "728x651",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
